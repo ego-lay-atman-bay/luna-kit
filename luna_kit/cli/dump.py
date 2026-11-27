@@ -32,6 +32,13 @@ class DumpCommand(CLICommand):
         )
 
         parser.add_argument(
+            '-m', '--metadata',
+            help = 'Path to an already-decrypted metadata binary file to use instead of the metadata block in the .ark file',
+            dest = 'metadata',
+            default = None,
+        )
+
+        parser.add_argument(
             '-i', '--ignore-errors',
             dest = 'ignore_errors',
             action = 'store_true',
@@ -198,6 +205,7 @@ class DumpCommand(CLICommand):
             arks.sort()
         
         aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+        metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
 
         extracted_folders = set()
 
@@ -212,7 +220,7 @@ class DumpCommand(CLICommand):
             ))
             extracted_folders.add(folder)
             try:
-                with ARK(ark_filename, aes_key = aes_keys) as ark:
+                with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                     for file_metadata in track(
                         ark.infolist(),
                         description = os.path.basename(ark_filename),

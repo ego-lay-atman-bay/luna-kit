@@ -101,6 +101,14 @@ class ARKParser(CLICommand):
                 help = 'Provide extra aes keys as hex strings to test against',
                 dest = 'aes_keys',
                 nargs = '+',
+                default = [],
+            )
+
+            action.add_argument(
+                '-m', '--metadata',
+                help = 'Path to an already-decrypted metadata binary file to use instead of the metadata block in the .ark file',
+                dest = 'metadata',
+                default = None,
             )
 
         create = subcommand.add_parser(
@@ -147,13 +155,14 @@ class ARKParser(CLICommand):
         if args.action == 'list':
             files: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
             summary: dict[str, dict[Literal['files', 'errors'], int]] = {}
             
             for filename in files:
                 ark_name_printed = False
 
 
-                with ARK(filename, aes_key = aes_keys) as ark:
+                with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                     for info in ark.infolist():
                         if isinstance(args.filter, list) and not any(fnmatch.fnmatch(info.filename, pattern) for pattern in args.filter):
                             continue
@@ -201,6 +210,7 @@ class ARKParser(CLICommand):
         elif args.action == 'extract':
             arks: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
             if len(arks) == 0:
                 console.print('[red]No ark files found[/]')
                 return
@@ -223,7 +233,7 @@ class ARKParser(CLICommand):
                 output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename)))
                 errors: int = 0
                 try:
-                    with ARK(ark_filename, aes_key = aes_keys) as ark:
+                    with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                         console.print(f'Extracting [yellow]{os.path.basename(ark_filename)}[/]')
                         for filename in track(
                             ark.namelist(),

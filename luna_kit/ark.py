@@ -48,6 +48,9 @@ except ImportError:
     _HAS_AES = False
 
 
+_ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
+
+
 class BadARKFile(Exception):
     pass
 
@@ -500,6 +503,7 @@ class ARK:
 
     __file_ctx: nullcontext | BinaryIO | None
     __file_pointer: BinaryIO | None
+    _metadata_file: PathOrBinaryFile | None
     mode: Literal['r', 'w', 'a']
     header: ARKHeader
     __metadata_collection: 'ARKMetadataCollection'
@@ -512,6 +516,7 @@ class ARK:
         file: PathOrBinaryFile,
         mode: Literal['r', 'w', 'a'] = 'r',
         aes_key: bytes | Iterable[bytes] | None = None,
+        metadata_file: PathOrBinaryFile | None = None,
         *,
         debug: bool = False,
     ):
@@ -583,6 +588,8 @@ class ARK:
         Args:
             file (PathOrBinaryFile): Input binary file. Must match the mode in the `mode` input.
             mode (Literal['r', 'w', 'a'], optional): The mode to open the file in. Defaults to 'r'.
+            aes_key (bytes | Iterable[bytes] | None, optional): AES key(s) to use for v5 ark files. Defaults to None.
+            metadata_file (PathOrBinaryFile | None, optional): External binary file containing already-decrypted metadata (either raw uncompressed structs or zstd-compressed). When provided, metadata is read from this file instead of the metadata block inside the ark file. Defaults to None.
 
         Raises:
             ValueError: Unknown mode
@@ -592,6 +599,7 @@ class ARK:
             raise ValueError(f"Unknown mode: '{mode}'")
         
         self.mode = mode
+        self._metadata_file = metadata_file
         self.header = ARKHeader()
         self.__metadata_collection = ARKMetadataCollection()
         self._info_collection = {}
@@ -607,6 +615,9 @@ class ARK:
                 if not isinstance(key, bytes):
                     raise ValueError(f"aes key must by bytes: {key}")
                 self._aes_keys.append(key)
+        
+        if self._metadata_file is not None and self.aes_key is None and len(self._aes_keys) == 1:
+            self.aes_key = self._aes_keys[0]
         
 
         match mode:
@@ -674,7 +685,7 @@ class ARK:
                 
                 for key in keys:
                     result = self._aes_decrypt(data, key, self.header.aes_metadata_iv)
-                    if result[:4] != bytes.fromhex('28b52ffd'): # zstd magic
+                    if result[:4] != _ZSTD_MAGIC: # zstd magic
                         continue
                     
                     self.aes_key = key
@@ -691,7 +702,7 @@ class ARK:
                         for hex_key in remote_keys.values():
                             key = bytes.fromhex(hex_key)
                             result = self._aes_decrypt(data, key, self.header.aes_metadata_iv)
-                            if result[:4] != bytes.fromhex('28b52ffd'): # zstd magic
+                            if result[:4] != _ZSTD_MAGIC: # zstd magic
                                 continue
                             
                             self.aes_key = key
@@ -703,7 +714,7 @@ class ARK:
                 raise ValueError('Cannot decrypt metadata')
             else:
                 result = self._aes_decrypt(data, self.aes_key, self.header.aes_metadata_iv)
-                if result[:4] != bytes.fromhex('28b52ffd'): # zstd magic
+                if result[:4] != _ZSTD_MAGIC: # zstd magic
                     raise ValueError('Cannot decrypt metadata')
                 return result
         else:
@@ -741,6 +752,14 @@ class ARK:
         
         return metadata_collection
 
+    def _read_external_metadata(self) -> bytes:
+        if self._metadata_file is None:
+            return b''
+        if isinstance(self._metadata_file, (str, pathlib.Path)) and not os.path.exists(self._metadata_file):
+            raise FileNotFoundError(f'Metadata file not found: {self._metadata_file}')
+        with open_binary(self._metadata_file, 'rb') as metadata_file:
+            return metadata_file.read()
+
     def _read_metadata_block(self):
         if not self.__file_pointer:
             return
@@ -750,35 +769,40 @@ class ARK:
         self.__file_buffer.clear()
         self.__removed_files.clear()
         
-        if self.header.metadata_offset <= 0 or self.header.metadata_length <= 0:
-            # Nothing to read
-            return
-        
-        self.__file_pointer.seek(0, os.SEEK_END)
-        filesize = self.__file_pointer.tell()
-
-
-        if filesize < 0:
-            raise BadARKFile('file size is negative, somehow...')
-        
-        if self.header.metadata_offset > filesize:
-            raise BadARKFile('Metadata offset is larger filesize')
-        
-        if self.header.metadata_offset + self.header.metadata_length > filesize:
-            raise BadARKFile("Metadata exceeds filesize")
-        
         metadata_struct = _METADATA_STRUCTS[self.header.version]
         metadata_size = dcs.get_struct_size(metadata_struct)
         raw_metadata_size = self.header.file_count * metadata_size
 
-        raw_metadata = self._get_raw_metadata()
-        if not raw_metadata:
-            return
+        if self._metadata_file is not None:
+            raw_metadata = self._read_external_metadata()
+            if raw_metadata[:4] == _ZSTD_MAGIC:
+                raw_metadata = self._decompress_metadata(raw_metadata)
+        else:
+            if self.header.metadata_offset <= 0 or self.header.metadata_length <= 0:
+                # Nothing to read
+                return
+            
+            self.__file_pointer.seek(0, os.SEEK_END)
+            filesize = self.__file_pointer.tell()
 
-        raw_metadata = self._decrypt_metadata(raw_metadata)
 
-        if self.header.version in [3,4,5]:
-            raw_metadata = self._decompress_metadata(raw_metadata)
+            if filesize < 0:
+                raise BadARKFile('file size is negative, somehow...')
+            
+            if self.header.metadata_offset > filesize:
+                raise BadARKFile('Metadata offset is larger filesize')
+            
+            if self.header.metadata_offset + self.header.metadata_length > filesize:
+                raise BadARKFile("Metadata exceeds filesize")
+
+            raw_metadata = self._get_raw_metadata()
+            if not raw_metadata:
+                return
+
+            raw_metadata = self._decrypt_metadata(raw_metadata)
+
+            if self.header.version in [3,4,5]:
+                raw_metadata = self._decompress_metadata(raw_metadata)
         
         if len(raw_metadata) != raw_metadata_size:
             raise BadARKFile(f"Expecting metadata size of {raw_metadata_size} but got {len(raw_metadata)}")
