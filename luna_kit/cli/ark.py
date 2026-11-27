@@ -95,6 +95,13 @@ class ARKParser(CLICommand):
             help = "Always extract",
         )
 
+        extract.add_argument(
+            '-e', '--skip-encrypted',
+            dest = 'skip_encrypted',
+            action = 'store_true',
+            help = 'Skip extracting encrypted files',
+        )
+
         for action in [list_, extract]:
             action.add_argument(
                 '-k', '--key', '--keys',
@@ -232,6 +239,7 @@ class ARKParser(CLICommand):
             for ark_filename in arks:
                 output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename)))
                 errors: int = 0
+                skipped: int = 0
                 try:
                     with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                         console.print(f'Extracting [yellow]{os.path.basename(ark_filename)}[/]')
@@ -248,6 +256,11 @@ class ARKParser(CLICommand):
                         ):
                             if isinstance(args.filter, list) and not any(fnmatch.fnmatch(filename, pattern) for pattern in args.filter):
                                 continue
+                            if args.skip_encrypted:
+                                info = ark.getinfo(filename)
+                                if info.encrypted or info.aes_encrypted:
+                                    skipped += 1
+                                    continue
                             try:
                                 ark.extract(
                                     filename,
@@ -264,6 +277,8 @@ class ARKParser(CLICommand):
                                     raise e
                     
                     console.print(f'[{"green" if errors == 0 else "yellow"}]Finished with {errors} errors[/]')
+                    if skipped:
+                        console.print(f'[yellow]Skipped {skipped} encrypted files[/]')
 
                 except Exception as e:
                     e.add_note(f'ark: {os.path.basename(ark_filename)}')

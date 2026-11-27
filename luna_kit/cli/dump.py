@@ -52,6 +52,13 @@ class DumpCommand(CLICommand):
         )
 
         parser.add_argument(
+            '-e', '--skip-encrypted',
+            dest = 'skip_encrypted',
+            action = 'store_true',
+            help = 'Skip extracting encrypted files',
+        )
+
+        parser.add_argument(
             '-a', '--no-atlas',
             dest = 'atlas',
             action = 'store_false',
@@ -227,6 +234,8 @@ class DumpCommand(CLICommand):
                         transient = True,
                     ):
                         if args.filter and (not fnmatch(file_metadata.filename, args.filter)):
+                            continue
+                        if args.skip_encrypted and (file_metadata.encrypted or file_metadata.aes_encrypted):
                             continue
                         try:
                             ark.extract(file_metadata, folder)
