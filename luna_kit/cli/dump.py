@@ -167,25 +167,23 @@ class DumpCommand(CLICommand):
                     description = description,
                 )
 
-        @overload
-        def glob_files(pattern: str, folders: list[str] | set[str], with_parent: Literal[True]) -> list[tuple[str, str]]: ...
-        @overload
-        def glob_files(pattern: str, folders: list[str] | set[str], with_parent: Literal[False] = False) -> set[str]: ...
-        def glob_files(pattern: str, folders: list[str] | set[str], with_parent: bool = False) -> set[str] | list[tuple[str, str]]:
-            files: list[tuple[str, str]] | set[str] = [] if with_parent else set()
-            for folder in folders:
-                new_files = {(folder, os.path.join(folder, file)) for file in glob(
-                    pattern,
-                    root_dir = folder,
-                    recursive = True,
-                    include_hidden = True,
-                )}
+        # maps absolute output path -> output folder it was extracted into,
+        # for every file that was extracted from the specified arks
+        extracted_files: dict[str, str] = {}
 
-                if with_parent:
-                    files += new_files
-                else:
-                    files |= {file[1] for file in new_files}
-            return files
+        @overload
+        def get_extracted(extension: str, with_parent: Literal[True]) -> list[tuple[str, str]]: ...
+        @overload
+        def get_extracted(extension: str, with_parent: Literal[False] = False) -> list[str]: ...
+        def get_extracted(extension: str, with_parent: bool = False) -> list[str] | list[tuple[str, str]]:
+            extension = extension.lower()
+            matches = [
+                (folder, path) for path, folder in extracted_files.items()
+                if path.lower().endswith(extension) and os.path.isfile(path)
+            ]
+            if with_parent:
+                return matches
+            return [path for _, path in matches]
 
         base_output = os.path.expanduser(args.output)
 
@@ -214,8 +212,6 @@ class DumpCommand(CLICommand):
         aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
         metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
 
-        extracted_folders = set()
-
         console.print('Extracting ark files')
 
         for ark_filename in arks:
@@ -225,7 +221,6 @@ class DumpCommand(CLICommand):
                 name = os.path.splitext(os.path.basename(ark_filename))[0],
                 dir = os.path.dirname(ark_filename),
             ))
-            extracted_folders.add(folder)
             try:
                 with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                     for file_metadata in track(
@@ -239,6 +234,10 @@ class DumpCommand(CLICommand):
                             continue
                         try:
                             ark.extract(file_metadata, folder)
+                            extracted_files[os.path.normpath(os.path.join(
+                                folder,
+                                file_metadata.filename,
+                            ))] = folder
                         except Exception as e:
                             e.add_note(f'filename: {file_metadata.filename}')
                             if args.ignore_errors:
@@ -253,7 +252,7 @@ class DumpCommand(CLICommand):
             
         if args.loc:
             console.print('Converting loc files')
-            loc_files = glob_files('**/*.loc', extracted_folders)
+            loc_files = get_extracted('.loc')
 
             for loc_filename in track(
                 loc_files,
@@ -276,7 +275,7 @@ class DumpCommand(CLICommand):
             
         if args.json:
             console.print('Formatting json files')
-            json_files = glob_files('**/*.json', extracted_folders)
+            json_files = get_extracted('.json')
             
             for json_filename in track(
                 json_files,
@@ -301,7 +300,7 @@ class DumpCommand(CLICommand):
         
         if args.xml:
             console.print('Formatting xml file')
-            xml_files = glob_files('**/*.xml', extracted_folders)
+            xml_files = get_extracted('.xml')
 
             for xml_filename in track(
                 xml_files,
@@ -322,7 +321,7 @@ class DumpCommand(CLICommand):
     
         if args.atlas:
             console.print('Splitting texatlas files')
-            atlas_files = glob_files('*/**.texatlas', extracted_folders, with_parent = True)
+            atlas_files = get_extracted('.texatlas', with_parent = True)
 
             with Progress(*COLUMNS, console = console, transient = True) as progress:
                 atlas_progress = progress.add_task('Splitting...')
@@ -349,7 +348,7 @@ class DumpCommand(CLICommand):
 
         if args.pvr:
             console.print('Converting pvr files')
-            pvr_files = glob_files('**/*.pvr', extracted_folders)
+            pvr_files = get_extracted('.pvr')
 
             for pvr_file in track(
                 pvr_files,
