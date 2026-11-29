@@ -72,8 +72,8 @@ class TexAtlas():
                     atlas_image.crop((
                         image_data['x'],
                         image_data['y'],
-                        image_data['x'] + image_data['width'] - 1,
-                        image_data['y'] + image_data['height'] - 1,
+                        image_data['x'] + image_data['width'],
+                        image_data['y'] + image_data['height'],
                     )),
                     dir = posix_path(os.path.dirname(atlas_file))
                 )
@@ -90,8 +90,8 @@ class TexAtlas():
             atlas_image.crop((
                 image_data['x'],
                 image_data['y'],
-                image_data['x'] + image_data['width'] - 1,
-                image_data['y'] + image_data['height'] - 1,
+                image_data['x'] + image_data['width'],
+                image_data['y'] + image_data['height'],
             )),
             dir = posix_path(atlas_file).removesuffix('/' + posix_path(image_data['atlas']))
         )
