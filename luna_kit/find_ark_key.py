@@ -3,16 +3,22 @@
 Standalone utility to recover the ARK AES key from a `libMyPonyWorld.so` file.
 
 The game never stores the AES key directly. It derives it at runtime with a
-tiny helper (`ARK_DeriveKey`) that XORs two 32-byte blobs sitting exactly
-0x20 (32) bytes apart in the binary's .rodata:
+tiny helper (`ARK_DeriveKey`) from obfuscated bytes in the binary's .rodata:
 
-    for i in range(32):
-        key[i] = blob_A[i] ^ blob_B[i]     # blob_B == blob_A + 0x20
+- Pre-11.6.0o: XORs two 32-byte blobs sitting 0x20 (32) bytes apart:
 
-The two blobs are pointed to by a pair of 7-digit hex addresses (for example
-0x127E3BC and 0x127E39C) that are always 32 numbers apart. This script locates
-`ARK_DeriveKey` by its unique instruction pattern, decodes the two ADRP/ADD
-pairs that point at those blobs, and XORs their 32 bytes to recover the key.
+      for i in range(32):
+          key[i] = blob_A[i] ^ blob_B[i]     # blob_B == blob_A + 0x20
+
+- 11.6.0o+: XORs each 4-byte group of a 128-byte table (producing the 32-byte
+  master key used with HMAC-SHA256 to derive index and per-file AES keys):
+
+      for i in range(32):
+          key[i] = table[4*i] ^ table[4*i+1] ^ table[4*i+2] ^ table[4*i+3]
+
+This script locates `ARK_DeriveKey` by its instruction pattern, decodes the
+ADRP/ADD address reference(s) to the .rodata key material, and recovers the
+32-byte key (with a .rodata marker fallback).
 
 Usage:
     python find_ark_key.py path/to/libMyPonyWorld.so [another.so ...]
@@ -25,8 +31,8 @@ import zipfile
 
 from .file_utils import PathOrBinaryFile, open_binary
 
-# The trailing 36 bytes of `ARK_DeriveKey` are identical across game versions.
-# They start right after the two ADRP/ADD address-loading pairs (20 bytes):
+# Pre-11.6.0o: trailing 36 bytes of `ARK_DeriveKey` (2-blob 32-byte XOR).
+# Starts right after the two ADRP/ADD address-loading pairs (20 bytes):
 #
 #   B      loc
 #   LDRB   W11, [X9, X8]
@@ -49,13 +55,50 @@ _SIGNATURE = bytes.fromhex(
     'c0 03 5f d6'
 )
 
+# 11.6.0o+: trailing 52 bytes of `ARK_DeriveKey` (4-way XOR over 128-byte table).
+# Starts right after the ADRP / MOV X8, XZR / ADD prologue (12 bytes), where
+# X9 is initialized to `&table[3]`:
+#
+#   B      loc
+#   LDURB  W10, [X9, #-3]
+#   LDURB  W11, [X9, #-2]
+#   LDURB  W12, [X9, #-1]
+#   LDRB   W13, [X9], #4
+#   EOR    W10, W11, W10
+#   EOR    W10, W10, W12
+#   EOR    W10, W10, W13
+#   STRB   W10, [X0, X8]
+#   ADD    X8, X8, #1
+#   CMP    X8, #0x20
+#   B.NE   loc
+#   RET
+_SIGNATURE_4WAY = bytes.fromhex(
+    '0a 00 00 14'
+    '2a d1 5f 38'
+    '2b e1 5f 38'
+    '2c f1 5f 38'
+    '2d 45 40 38'
+    '6a 01 0a 4a'
+    '4a 01 0c 4a'
+    '4a 01 0d 4a'
+    '0a 68 28 38'
+    '08 05 00 91'
+    '1f 81 00 f1'
+    'c1 fe ff 54'
+    'c0 03 5f d6'
+)
+
 _KEY_LENGTH = 32
 
 # The "deadbeaf" marker (0x00FABCDE, 0xDEADBEAF, 0xBEAFDEAD, 0x12141412) that
-# appears in .rodata immediately around the XXTEA key and right before the two
-# AES key blobs. Used as a secondary landmark to locate the key:
+# appears in .rodata around the XXTEA key and AES key material. Used as a
+# secondary landmark to locate the key:
 #
+# Pre-11.6.0o:
 #   [marker 16][XXTEA key 16][marker 16][blob B 32][blob A 32]
+#
+# 11.6.0o+:
+#   [marker 16][4-way XOR table 128][XXTEA blob 1 16][XXTEA blob 2 16]["\x00ark-index\x00"]
 _MARKER = bytes.fromhex(
     'de bc fa 00'
     'af be ad de'
@@ -63,8 +106,13 @@ _MARKER = bytes.fromhex(
     '12 14 14 12'
 )
 
-# The XXTEA key, stored in plaintext 0x10 bytes before the AES blobs.
+# The XXTEA key (stored in plaintext pre-11.6.0o, or XOR-split into two 16-byte
+# blobs in 11.6.0o+).
 _XXTEA_KEY = bytes.fromhex('34 2a 5b 3d 10 ff 3f 92 a4 46 e3 00 2b 90 74 0c')
+
+# Label appended to the archive IV when deriving the ARK v5 index key; sits
+# immediately after the XOR-split XXTEA key blobs in 11.6.0o+ .rodata.
+_ARK_INDEX_LABEL = b'\x00ark-index\x00'
 
 
 def _sign_extend(value, bits):
@@ -132,10 +180,69 @@ def _xor(a, b):
     return bytes(x ^ y for x, y in zip(a, b))
 
 
-def _find_by_signature(data):
-    """Primary method: locate ARK_DeriveKey by its instruction signature."""
-    segments = _load_segments(data)
+def _xor4(table):
+    return bytes(
+        table[i] ^ table[i + 1] ^ table[i + 2] ^ table[i + 3]
+        for i in range(0, len(table), 4)
+    )
 
+
+def _find_by_signature_4way(data, segments):
+    """Locate 11.6.0o+ ARK_DeriveKey (4-way XOR over a 128-byte table)."""
+    start = 0
+    while True:
+        match = data.find(_SIGNATURE_4WAY, start)
+        if match == -1:
+            break
+        start = match + 1
+
+        func_off = match - 12
+        if func_off < 0:
+            continue
+
+        try:
+            func_va = _offset_to_va(func_off, segments)
+        except ValueError:
+            continue
+
+        prolog = struct.unpack_from('<3I', data, func_off)
+        adrp_idx = add_idx = mov_idx = None
+        for i, insn in enumerate(prolog):
+            if (insn & 0x9F000000) == 0x90000000:      # ADRP Xd, page
+                adrp_idx = i
+            elif (insn & 0xFFC00000) == 0x91000000:    # ADD Xd, Xn, #imm
+                add_idx = i
+            elif (insn & 0xFFFFFFE0) == 0xAA1F03E0:    # MOV Xd, XZR
+                mov_idx = i
+
+        if adrp_idx is None or add_idx is None or mov_idx is None or adrp_idx > add_idx:
+            continue
+
+        adrp_insn = prolog[adrp_idx]
+        add_insn = prolog[add_idx]
+        if ((add_insn >> 5) & 0x1F) != (adrp_insn & 0x1F):
+            continue
+
+        # X9 is initialized to `&table[3]` for the LDURB #-3/#-2/#-1 + LDRB #4 loop.
+        addr_plus_3 = _decode_adrp(adrp_insn, func_va + adrp_idx * 4) + _decode_add_imm(add_insn)
+        table_va = addr_plus_3 - 3
+
+        try:
+            table_off = _va_to_offset(table_va, segments)
+        except ValueError:
+            continue
+
+        table = data[table_off : table_off + _KEY_LENGTH * 4]
+        if len(table) != _KEY_LENGTH * 4:
+            continue
+
+        return _xor4(table)
+
+    return None
+
+
+def _find_by_signature_2way(data, segments):
+    """Locate pre-11.6.0o ARK_DeriveKey (XOR of two 32-byte blobs)."""
     start = 0
     while True:
         match = data.find(_SIGNATURE, start)
@@ -183,22 +290,80 @@ def _find_by_signature(data):
 
         return _xor(blob_a, blob_b)
 
+    return None
+
+
+def _find_by_signature(data):
+    """Primary method: locate ARK_DeriveKey by its instruction signature."""
+    segments = _load_segments(data)
+
+    for finder in (_find_by_signature_4way, _find_by_signature_2way):
+        key = finder(data, segments)
+        if key is not None:
+            return key
+
     raise ValueError('could not locate ARK_DeriveKey in the binary')
 
 
 def _find_by_marker(data):
     """Secondary method: locate the key via the deadbeaf marker + XXTEA key.
 
-    In .rodata the layout is (relative to the plaintext XXTEA key):
+    Supports both .rodata layouts across game versions even if ARK_DeriveKey's
+    code changes (or on non-arm64 architectures):
 
+    11.6.0o+:
+        offset  0x00:  marker (16 bytes)
+        offset +0x10:  4-way XOR master key table (128 bytes)
+        offset +0x90:  XXTEA key blob 1 (16 bytes)
+        offset +0xa0:  XXTEA key blob 2 (16 bytes)  (blob 1 ^ blob 2 == XXTEA key)
+        offset +0xb0:  "\\x00ark-index\\x00"
+
+    Pre-11.6.0o (relative to the plaintext XXTEA key):
         offset -0x10:  marker (16 bytes)   (optional padding before it)
         offset  0x00:  XXTEA key (16 bytes)
         offset +0x10:  marker (16 bytes)
         offset +0x20:  blob B (32 bytes)
         offset +0x40:  blob A (32 bytes)
-
-    This works across versions even if ARK_DeriveKey's code changes.
     """
+    # 11.6.0o+ layout via deadbeaf marker + XOR-split XXTEA key.
+    start = 0
+    while True:
+        idx = data.find(_MARKER, start)
+        if idx == -1:
+            break
+        start = idx + 1
+
+        xxtea_a = data[idx + 0x90 : idx + 0xa0]
+        xxtea_b = data[idx + 0xa0 : idx + 0xb0]
+        if len(xxtea_b) != len(_XXTEA_KEY) or _xor(xxtea_a, xxtea_b) != _XXTEA_KEY:
+            continue
+
+        table = data[idx + 0x10 : idx + 0x90]
+        if len(table) != _KEY_LENGTH * 4:
+            continue
+
+        return _xor4(table)
+
+    # 11.6.0o+ fallback via "\x00ark-index\x00" + XOR-split XXTEA key.
+    start = 0
+    while True:
+        idx = data.find(_ARK_INDEX_LABEL, start)
+        if idx == -1:
+            break
+        start = idx + 1
+
+        if idx < 0xa0:
+            continue
+
+        xxtea_a = data[idx - 0x20 : idx - 0x10]
+        xxtea_b = data[idx - 0x10 : idx]
+        if _xor(xxtea_a, xxtea_b) != _XXTEA_KEY:
+            continue
+
+        table = data[idx - 0xa0 : idx - 0x20]
+        return _xor4(table)
+
+    # Pre-11.6.0o layout via plaintext XXTEA key + deadbeaf marker.
     start = 0
     while True:
         idx = data.find(_XXTEA_KEY, start)
