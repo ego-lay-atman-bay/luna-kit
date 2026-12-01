@@ -11,3 +11,4 @@ from . import model
 from . import audio
 from . import swf
 from .cli import CLI
+from .keys import KeysCommand
