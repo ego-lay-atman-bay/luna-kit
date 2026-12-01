@@ -95,12 +95,27 @@ class ARKParser(CLICommand):
             help = "Always extract",
         )
 
+        extract.add_argument(
+            '-e', '--skip-encrypted',
+            dest = 'skip_encrypted',
+            action = 'store_true',
+            help = 'Skip extracting encrypted files',
+        )
+
         for action in [list_, extract]:
             action.add_argument(
                 '-k', '--key', '--keys',
                 help = 'Provide extra aes keys as hex strings to test against',
                 dest = 'aes_keys',
                 nargs = '+',
+                default = [],
+            )
+
+            action.add_argument(
+                '-m', '--metadata',
+                help = 'Path to an already-decrypted metadata binary file to use instead of the metadata block in the .ark file',
+                dest = 'metadata',
+                default = None,
             )
 
         create = subcommand.add_parser(
@@ -147,13 +162,14 @@ class ARKParser(CLICommand):
         if args.action == 'list':
             files: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
             summary: dict[str, dict[Literal['files', 'errors'], int]] = {}
             
             for filename in files:
                 ark_name_printed = False
 
 
-                with ARK(filename, aes_key = aes_keys) as ark:
+                with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                     for info in ark.infolist():
                         if isinstance(args.filter, list) and not any(fnmatch.fnmatch(info.filename, pattern) for pattern in args.filter):
                             continue
@@ -201,6 +217,7 @@ class ARKParser(CLICommand):
         elif args.action == 'extract':
             arks: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
             if len(arks) == 0:
                 console.print('[red]No ark files found[/]')
                 return
@@ -222,8 +239,9 @@ class ARKParser(CLICommand):
             for ark_filename in arks:
                 output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename)))
                 errors: int = 0
+                skipped: int = 0
                 try:
-                    with ARK(ark_filename, aes_key = aes_keys) as ark:
+                    with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
                         console.print(f'Extracting [yellow]{os.path.basename(ark_filename)}[/]')
                         for filename in track(
                             ark.namelist(),
@@ -238,6 +256,11 @@ class ARKParser(CLICommand):
                         ):
                             if isinstance(args.filter, list) and not any(fnmatch.fnmatch(filename, pattern) for pattern in args.filter):
                                 continue
+                            if args.skip_encrypted:
+                                info = ark.getinfo(filename)
+                                if info.encrypted or info.aes_encrypted:
+                                    skipped += 1
+                                    continue
                             try:
                                 ark.extract(
                                     filename,
@@ -254,6 +277,8 @@ class ARKParser(CLICommand):
                                     raise e
                     
                     console.print(f'[{"green" if errors == 0 else "yellow"}]Finished with {errors} errors[/]')
+                    if skipped:
+                        console.print(f'[yellow]Skipped {skipped} encrypted files[/]')
 
                 except Exception as e:
                     e.add_note(f'ark: {os.path.basename(ark_filename)}')
