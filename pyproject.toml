@@ -71,6 +71,7 @@ model = [
   "Pillow",
   # "astc-encoder-py",
   "texture2ddecoder",
+  "lxml",
 ]
 
 # Minimal model dependencies (for rk-blender)
@@ -80,6 +81,7 @@ rk = [
   # "astc-encoder-py",
   "Pillow",
   "texture2ddecoder",
+  "lxml",
 ]
 
 download = [
