@@ -75,18 +75,19 @@ class _v1Header(DataclassStructProtocol):
     version: dcs.U32 = 0
 
 @dcs.dataclass_struct(size = 'std', byteorder='little')
-class _v3v4Header(DataclassStructProtocol):
+class _v3Header(DataclassStructProtocol):
     file_count: dcs.U32 = 0
     metadata_offset: dcs.U32 = 0
     version: dcs.U32 = 0
     metadata_length: dcs.U32 = 0
     aes_metadata_iv: Annotated[bytes, 16] = b'\x00' * 16
 
-_HEADER_STRUCTS: dict[int, Type[_v1Header | _v3v4Header]] = {
+_HEADER_STRUCTS: dict[int, Type[_v1Header | _v3Header]] = {
     1: _v1Header,
-    3: _v3v4Header,
-    4: _v3v4Header,
-    5: _v3v4Header,
+    2: _v1Header,
+    3: _v3Header,
+    4: _v3Header,
+    5: _v3Header,
 }
 
 @dataclass
@@ -133,7 +134,7 @@ class ARKHeader:
                 metadata_offset = self.metadata_offset,
                 version = self.version,
             ).pack()
-        elif issubclass(version_struct, _v3v4Header):
+        elif issubclass(version_struct, _v3Header):
             return version_struct(
                 file_count = self.file_count,
                 metadata_offset = self.metadata_offset,
@@ -164,28 +165,22 @@ class ARKHeader:
         filesize = file.tell()
         file.seek(0)
 
-        if version not in _HEADER_STRUCTS:
+        version_struct = _HEADER_STRUCTS.get(version)
+        if not version_struct:
             raise BadARKFile(f'Unknown file version {version}')
         
-        header: _v1Header | _v3v4Header
+        header: _v1Header | _v3Header
 
-        if version == 1:
-            header = _v1Header.from_packed(
-                file.read(_v1Header.__dataclass_struct__.size)
-            )
-        elif version in [3, 4, 5]:
-            header = _v3v4Header.from_packed(
-                file.read(_v3v4Header.__dataclass_struct__.size)
-            )
-        else:
-            raise BadARKFile(f"Unknown file version: {version}")
+        header = version_struct.from_packed(
+            file.read(version_struct.__dataclass_struct__.size)
+        )
         
         return cls(
             file_count = header.file_count,
             version = header.version,
             metadata_offset = header.metadata_offset,
-            metadata_length = header.metadata_length if isinstance(header, _v3v4Header) else filesize - header.metadata_offset,
-            aes_metadata_iv = header.aes_metadata_iv if isinstance(header, _v3v4Header) else b'',
+            metadata_length = header.metadata_length if isinstance(header, _v3Header) else filesize - header.metadata_offset,
+            aes_metadata_iv = header.aes_metadata_iv if isinstance(header, _v3Header) else b'',
         )
     
     def copy(self) -> 'ARKHeader':
@@ -206,7 +201,7 @@ class ARKHeader:
 
 
 @dcs.dataclass_struct(size = 'std', byteorder='little')
-class _v1v3MetadataStruct(DataclassStructProtocol):
+class _v1MetadataStruct(DataclassStructProtocol):
     filename: Annotated[bytes, 128]
     pathname: Annotated[bytes, 128]
     file_location: dcs.U32
@@ -248,9 +243,10 @@ class _v5MetadataStruct(DataclassStructProtocol):
     aes_iv: Annotated[bytes, 16]
 
 
-_METADATA_STRUCTS: dict[int, Type[_v1v3MetadataStruct | _v4MetadataStruct | _v5MetadataStruct]] = {
-    1: _v1v3MetadataStruct,
-    3: _v1v3MetadataStruct,
+_METADATA_STRUCTS: dict[int, Type[_v1MetadataStruct | _v4MetadataStruct | _v5MetadataStruct]] = {
+    1: _v1MetadataStruct,
+    2: _v1MetadataStruct,
+    3: _v1MetadataStruct,
     4: _v4MetadataStruct,
     5: _v5MetadataStruct,
 }
@@ -333,7 +329,7 @@ class ARKMetadata:
         if not metadata_struct:
             raise BadARKFile(f'Unknown file version: {version}')
         
-        if issubclass(metadata_struct, _v1v3MetadataStruct):
+        if issubclass(metadata_struct, _v1MetadataStruct):
             return metadata_struct(
                 filename = self.filename.encode(),
                 pathname = self.pathname.encode(),
@@ -848,7 +844,7 @@ class ARK:
 
             raw_metadata = self._decrypt_metadata(raw_metadata)
 
-            if self.header.version in [3,4,5]:
+            if self.header.version in [2,3,4,5]:
                 raw_metadata = self._decompress_metadata(raw_metadata)
         
         if len(raw_metadata) != raw_metadata_size:
@@ -871,7 +867,7 @@ class ARK:
         if len(metadata_list) == 0:
             return data
         
-        if self.header.version in [3,4,5]:
+        if self.header.version in [2,3,4,5]:
             data = zstandard.compress(data, 12)
         
         self.compressed_metadata = data
@@ -932,7 +928,7 @@ class ARK:
         if file_info.compressed:
             if self.header.version == 1:
                 file_data = zlib.decompress(file_data)
-            elif self.header.version in [3,4,5]:
+            elif self.header.version in [2,3,4,5]:
                 file_data = self._decompressor.decompress(file_data, metadata.original_filesize)
             else:
                 raise ValueError(f'Unknown file version: {self.header.version}')
@@ -1688,7 +1684,7 @@ class ARKFile(io.BufferedIOBase):
         if self.compressed:
             if self._ark.header.version == 1:
                 result = zlib.compress(result)
-            elif self._ark.header.version in [3,4,5]:
+            elif self._ark.header.version in [2,3,4,5]:
                 result = zstandard.compress(result)
             else:
                 raise BadARKFile(f'Unknown file version: {self._ark.header.version}')
