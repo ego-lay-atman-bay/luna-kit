@@ -145,6 +145,9 @@ class LOC(UserDict):
     
     def items(self):
         return self.data.items()
+
+    def __getitem__(self, key: str) -> str:
+        return super().__getitem__(key)
     
     def __setitem__(self, key: str, value: str) -> None:
         super().__setitem__(key, value)
