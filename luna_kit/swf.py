@@ -3,6 +3,7 @@ from glob import glob
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -589,40 +590,49 @@ class SWF:
         output_path: str | Path,
         fps: float | None = None,
         lossless: bool = True,
-        extra_args: list[str] | None = None,
     ):
         """
         Render swf to webp. This expects `.fix()` to be called beforehand,
-        otherwise the image will be blank. This function requires `ffmpeg` to
-        be installed on the PATH, otherwise it will error.
+        otherwise the image will be blank.
 
         Args:
             output_path (str | Path): Output webp path
             fps (float | None, optional): The fps. Defaults to swf fps.
             lossless (bool, optional): Whether it's lossless or lossy. Defaults to True.
-            extra_args (list[str] | None, optional): Extra arguments to pass into ffmpeg. Defaults to None.
-
-        Returns:
-            CompletedProcess[bytes]: Subprocess result
         """
+
+        if fps is None:
+            fps = self.fps
+
         with tempfile.TemporaryDirectory() as frames_dir:
+            frames_dir_path = Path(frames_dir)
+            
             self.export_frames(frames_dir)
 
-            ffmpeg_cmd = [
-                "ffmpeg", "-y",
-                "-framerate", str(fps or self.fps),
-                "-start_number", "1",
-                "-i", os.path.join(frames_dir, "%d.png"),
-                "-c:v", "libwebp_anim",
-                "-lossless", "1" if lossless else "0",
-                "-loop", "0",
-                str(output_path),
-            ]
+            images: list[Image.Image] = []
 
-            if extra_args is not None:
-                ffmpeg_cmd += extra_args
+            frames_dir_path.glob('*.png')
+
+            pattern = re.compile(r'^\d+\.png$')
+
+            filenames = list(filter(
+                lambda name: re.match(pattern, name),
+                os.listdir(frames_dir),
+            ))
             
-            return subprocess.run(ffmpeg_cmd, check=True, capture_output=True)
+            filenames.sort(key = lambda name: int(name.removesuffix('.png')))
+
+            for filename in filenames:
+                images.append(Image.open(os.path.join(frames_dir, filename)))
+            
+            images[0].save(
+                output_path,
+                'webp',
+                lossless = lossless,
+                save_all = True,
+                append_images = images[1:],
+                duration = (1 / fps) * 1000,
+            )
 
     # persistence
 
