@@ -49,6 +49,8 @@ class DumpCommand(CLICommand):
             '-f', '--filter',
             dest = 'filter',
             help = 'Filter extracted files based on glob pattern',
+            nargs = '+',
+            default = [],
         )
 
         parser.add_argument(
@@ -228,7 +230,11 @@ class DumpCommand(CLICommand):
                         description = os.path.basename(ark_filename),
                         transient = True,
                     ):
-                        if args.filter and (not fnmatch(file_metadata.filename, args.filter)):
+                        
+                        if args.filter and (not next(
+                            (True for f in args.filter if fnmatch(file_metadata.filename, f)),
+                            False
+                        )):
                             continue
                         if args.skip_encrypted and (file_metadata.encrypted or file_metadata.aes_encrypted):
                             continue
