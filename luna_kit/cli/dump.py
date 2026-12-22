@@ -276,6 +276,7 @@ class DumpCommand(CLICommand):
         if args.json:
             console.print('Formatting json files')
             json_files = get_extracted('.json')
+            json_files.extend(get_extracted('.oh'))
             
             for json_filename in track(
                 json_files,
