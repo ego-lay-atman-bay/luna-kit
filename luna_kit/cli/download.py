@@ -1,3 +1,5 @@
+from luna_kit.api import xxh32_file
+
 from ..console import console
 from .cli import CLI, CLICommand
 from typing import overload
@@ -194,6 +196,14 @@ class DownloadCommand(CLICommand):
                         ) as downloader:
                             downloader.response.raise_for_status()
                             downloader.full_download(console)
+
+                            with open(os.path.join(output, filename), 'rb') as file_in:
+                                new_hash = xxh32_file(file_in.read())
+                            
+                            if new_hash != file.get('asset_hash'):
+                                console.print(f'[red]asset hash for {filename} does not match')
+
+
                     except HTTPError:
                         console.print('failed to download')
         
