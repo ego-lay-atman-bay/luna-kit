@@ -1,5 +1,7 @@
 from typing import TypedDict, Literal, Optional, NotRequired, Required, Mapping, Annotated
 
+from .arenasettings import ArenaDDType
+
 __all__ = ['DefaultGameCampaignType']
 
 # General
@@ -15,84 +17,6 @@ class ConversionMilestone(TypedDict):
 class Price(TypedDict):
     currency: str
     cost: int
-
-# Siege info
-class ChangelingUPG(TypedDict):
-    ID: str
-    Power: int
-
-class SiegeUpgrade(TypedDict):
-    Bonus: int
-    Cost: int
-    NewCostume: bool
-
-class SiegeBoss(TypedDict):
-    ID: str
-    BossHP: int
-    TimeMinutes: float
-    MinionsBeforeBoss: int
-    MinionHP: int
-    MinionCurrencyReward: int
-    CurrencyCappings: list[int]
-    ClickerBonus: dict[Literal[
-        'CurrencyPerClick',
-        'MaxClicksPerActivation',
-        'ActivationDurationMin',
-        'ActivationDurationMax',
-        'ActivationCooldownMin',
-        'ActivationCooldownMax',
-        'CurrencyCapping',
-        'CurrencyCooldownMinutes',
-    ], int]
-    
-
-class Siege(TypedDict):
-    TLS_ID: str
-    HelperPowers: list[int]
-    ChangelingUPG: list[ChangelingUPG]
-    MainPonyBasePower: int
-    HelmUpgrades: list[SiegeUpgrade]
-    ArmorUpgrades: list[SiegeUpgrade]
-    ConversionMilestones: list[ConversionMilestone]
-    Bosses: list[SiegeBoss]
-
-
-# Blitz data
-class HitCurrencyReward(TypedDict):
-    Min: int
-    Max: int
-    Chance: float
-
-class BlitzReward(TypedDict):
-    RemainingHP: int
-    AltReward: Reward
-    Reward: Reward
-
-class BlitzUpgrade(TypedDict):
-    Cost: int
-    Kind: Literal[0,1,2]
-    Amount: int
-
-class Blitz(TypedDict):
-    TLS_ID: str
-    BossHP: int
-    BasePower: int
-    BaseEnergy: int
-    BaseCooldown: int
-    HitCurrencyRewards: list[HitCurrencyReward]
-    Rewards: list[BlitzReward]
-    Upgrades: list[BlitzUpgrade]
-    Helpers: list[dict[Literal['PowerBonus'], int]]
-    ConversionMilestones: list[ConversionMilestone]
-    BossHP2nd: int
-    Helpers2nd: list[dict[Literal['PowerBonus'], int]]
-    HelpersLB: list[dict[Literal['PowerBonus'], int]]
-
-# Arena
-class Arena(TypedDict):
-    Parameters: list[Siege]
-    Bosses: list[SiegeBoss]
-    ClickerBosses: list
 
 # PiggyBank
 
@@ -648,7 +572,7 @@ class PonyTaskData(TypedDict, total = False):
 class DefaultGameCampaignType(TypedDict):
     AskIDFATracking: dict[Literal['Enabled'], bool]
     CrashlyticsParams: dict[Literal['Enabled'], bool]
-    Arena: Arena
+    Arena: ArenaDDType
     deprecated_game_version: dict[Literal['versions'], list[str]]
     PiggyBank: PiggyBank
     mapzones: dict[Literal[
