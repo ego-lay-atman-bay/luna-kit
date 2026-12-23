@@ -73,7 +73,6 @@ class RKModel:
         self.header = Header()
         self.name = ''
         self.section_headers = {}
-        self.materials: list[Material] = []
         self.bones: list[Bone] = []
         self.materials: list[Material] = []
         self.attributes: list[tuple[int, int, int]] = []
