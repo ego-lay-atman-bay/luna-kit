@@ -10,8 +10,7 @@ up to 10.1.0, and in arenasettings_dd.json from 10.7.0.
 QTE settings: inline on each boss in 5.6.0-5.8.0; from 5.9.0 each boss names a
 preset (QTEPreset) in arenaqtesettings.json.
 
- This is not an exhaustive
-version diff as many versions were skipped.
+This is not an exhaustive version diff as many versions were skipped.
 
 NotRequired marks a key that is absent from at least one entry. "Added in X" means
 X is the first version in this set that has it; versions between 6.0.0 and 6.7.0
