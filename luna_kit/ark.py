@@ -14,6 +14,7 @@ import tempfile
 from typing import (
     Annotated,
     BinaryIO,
+    IO,
     ClassVar,
     Iterator,
     Literal,
@@ -55,6 +56,40 @@ _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 class BadARKFile(Exception):
     pass
 
+_CHUNK = 1024 * 1024
+_SPOOL_MAX = 8 * _CHUNK
+
+def _copy(source: IO[bytes], dest: IO[bytes], size: int | None = None) -> None:
+    """Copy `size` bytes (or everything) in chunks."""
+    while size is None or size > 0:
+        chunk = source.read(_CHUNK if size is None else min(_CHUNK, size))
+        if not chunk:
+            if size:
+                raise BadARKFile('Unexpected end of file')
+            return
+        dest.write(chunk)
+        if size is not None:
+            size -= len(chunk)
+
+def _payload_dir() -> str | None:
+    """
+    Directory for file payloads. `/tmp` is often RAM-backed on Linux, so use
+    `/var/tmp` there. `None` means the platform's default temp directory.
+    """
+    path = '/var/tmp'
+    if sys.platform.startswith('linux') and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+        return path
+    return None
+
+def _md5(buffer: IO[bytes]) -> 'hashlib._Hash':
+    pos = buffer.tell()
+    buffer.seek(0)
+    digest = hashlib.md5()
+    while chunk := buffer.read(_CHUNK):
+        digest.update(chunk)
+    buffer.seek(pos)
+    return digest
+
 class DataclassStructProtocol:
     """Stub for dataclass struct typechecking"""
 
@@ -93,7 +128,7 @@ _HEADER_STRUCTS: dict[int, Type[_v1Header | _v3Header]] = {
 @dataclass
 class ARKHeader:
     file_count: int = 0
-    version: int = 4
+    version: int = 5
     metadata_offset: int = -1
     metadata_length: int = -1
     aes_metadata_iv: bytes = b''
@@ -510,6 +545,7 @@ class ARK:
     _info_collection: dict[str, ARKInfo]
     __file_buffer: 'dict[str, ARKFile]'
     __removed_files: list[str]
+    _staging: IO[bytes] | None
 
     def __init__(
         self,
@@ -604,6 +640,7 @@ class ARK:
         self.__metadata_collection = ARKMetadataCollection()
         self._info_collection = {}
         self.__file_buffer = {}
+        self._staging = None
         self.__removed_files = []
         self._aes_keys = []
         self._aes_key_derived = None
@@ -633,14 +670,35 @@ class ARK:
                 file_mode = 'rb'
             
         self.filename = None
-        if isinstance(file, str):
-            self.filename = file
+        if isinstance(file, (str, os.PathLike)):
+            self.filename = os.fspath(file)
         
         self.__file_ctx = open_binary(file, file_mode)
         self.__file_pointer = self.__file_ctx.__enter__()
         if not debug and mode in ['r', 'a']:
             self._read()
     
+    def _archive_temp(self) -> IO[bytes]:
+        """
+        Temp file for rebuilding the archive: hidden, next to the source if
+        possible, otherwise wherever payloads go.
+        """
+        if self.filename:
+            directory, name = os.path.split(os.path.abspath(self.filename))
+            try:
+                return tempfile.TemporaryFile('w+b', dir=directory, prefix=f'.{name}-', suffix='.tmp')
+            except OSError:
+                pass  # e.g. the file is writable but its folder isn't
+        return tempfile.TemporaryFile('w+b', dir=_payload_dir(), prefix='.luna-kit-', suffix='.tmp')
+
+    def _stage(self, buffer: IO[bytes]) -> tuple[int, int]:
+        if self._staging is None:
+            self._staging = tempfile.TemporaryFile(dir=_payload_dir())
+        offset = self._staging.seek(0, os.SEEK_END)
+        buffer.seek(0)
+        _copy(buffer, self._staging)
+        return offset, self._staging.tell() - offset
+
     def _read(self):
         self._read_header()
         self._read_metadata_block()
@@ -857,9 +915,7 @@ class ARK:
         self.__metadata_collection._sort_collection()
 
     def _write_metadata_block(self, metadata_list: list[ARKMetadata]):
-        data = b''
-        for metadata in metadata_list:
-            data += metadata.pack(self.header.version)
+        data = b''.join(metadata.pack(self.header.version) for metadata in metadata_list)
         
         self.raw_metadata = data
 
@@ -1116,8 +1172,7 @@ class ARK:
             with self.open(file, 'r') as arkfile:
                 os.makedirs(os.path.dirname(output), exist_ok = True)
                 with open(output, 'wb') as diskfile:
-                    # shutil.copyfileobj(arkfile, diskfile)
-                    diskfile.write(arkfile.getbuffer())
+                    shutil.copyfileobj(arkfile, diskfile, _CHUNK)
                 
                 if info.timestamp is not None:
                     timestamp = int(info.timestamp.timestamp())
@@ -1399,8 +1454,6 @@ class ARK:
         if not self.writable():
             raise ValueError('File is not writable')
         
-        filename = os.path.basename(self.filename or '')
-
         temp_header = self.header.copy()
         temp_header.file_count = len(self._info_collection)
         temp_header.metadata_offset = -1
@@ -1408,13 +1461,13 @@ class ARK:
 
         new_metadata: list[ARKMetadata] = []
         
-        with tempfile.TemporaryFile('w+b', prefix = 'luna-kit-', suffix = f'-{filename}.ark') as temp:
+        with self._archive_temp() as temp:
             temp.write(b'\x00' * temp_header.packed_size) # Placeholder bytes
             for info in self._info_collection.values():
                 if info.dirty:
-                    data, metadata = self.__file_buffer[info.filename].pack()
-                    metadata.file_location = temp.tell()
-                    temp.write(data)
+                    offset = temp.tell()
+                    metadata = self.__file_buffer[info.filename].pack_to(temp)
+                    metadata.file_location = offset
                 else:
                     original_metadata = self.__metadata_collection[info.filename]
                     metadata = original_metadata.copy()
@@ -1422,7 +1475,7 @@ class ARK:
 
                     self.__file_pointer.seek(original_metadata.file_location)
                     size = original_metadata.encrypted_size or original_metadata.compressed_size or original_metadata.original_filesize
-                    temp.write(self.__file_pointer.read(size))
+                    _copy(self.__file_pointer, temp, size)
                 
                 new_metadata.append(metadata)
             
@@ -1464,6 +1517,9 @@ class ARK:
             if self.writable() and self.dirty:
                 self.save()
             
+            if self._staging is not None:
+                self._staging.close()
+                self._staging = None
             self.__file_pointer = None
             self.__file_ctx.__exit__(exc_type, exc_val, exc_traceback)
             self.__file_ctx = None
@@ -1507,6 +1563,8 @@ class ARKFile(io.BufferedIOBase):
     _info: ARKInfo
     _mode: Literal['r', 'w', 'a']
     _open: bool
+    _buffer: IO[bytes] | None
+    _staged: tuple[int, int] | None
     
     def __init__(
         self,
@@ -1524,7 +1582,12 @@ class ARKFile(io.BufferedIOBase):
         if mode == 'w':
             initial_data = b''
     
-        self._buffer = io.BytesIO(initial_data)
+        if mode == 'r':
+            self._buffer = io.BytesIO(initial_data)  # shares bytes, no copy
+        else:
+            self._buffer = tempfile.SpooledTemporaryFile(_SPOOL_MAX, dir=_payload_dir())
+            self._data.write(initial_data)
+        self._staged = None
         self._ark = ark_instance
         self._info = metadata
         self._open = False
@@ -1551,7 +1614,8 @@ class ARKFile(io.BufferedIOBase):
             raise ValueError('Cannot write to file in readonly ARK file')
         
         self._mode = mode
-        
+        if self._buffer is None:
+            self._buffer = self._load()
         self._open = True
         if mode == 'w':
             self.seek(0)
@@ -1593,65 +1657,71 @@ class ARKFile(io.BufferedIOBase):
     
     def seek(self, offset: int, whence: int = os.SEEK_SET, /) -> int:
         self._check_open()
-        return self._buffer.seek(offset, whence)
+        return self._data.seek(offset, whence)
     
     def tell(self) -> int:
         self._check_open()
-        return self._buffer.tell()
+        return self._data.tell()
 
     def read(self, size: int | None = -1, /) -> bytes:
         self._check_open()
         self._check_readable()
-        return self._buffer.read(size)
+        return self._data.read(-1 if size is None else size)
     
     def readline(self, size: int | None = -1, /) -> bytes:
         self._check_open()
         self._check_readable()
-        return self._buffer.readline(size)
+        return self._data.readline(-1 if size is None else size)
 
     def readlines(self, size: int = -1, /) -> list[bytes]:
         self._check_open()
         self._check_readable()
-        return self._buffer.readlines(size)
+        return self._data.readlines(size)
     
     def write(self, buffer: 'Buffer', /) -> int:
         self._check_open()
         self._check_writable()
-        return self._buffer.write(buffer)
+        return self._data.write(buffer)
 
     def writelines(self, lines: Iterable['Buffer'], /) -> None:
         self._check_open()
         self._check_writable()
-        return self._buffer.writelines(lines)
+        return self._data.writelines(lines)
     
     def truncate(self, size: int | None = None, /) -> int:
         self._check_open()
         self._check_writable()
-        return self._buffer.truncate(size)
+        return self._data.truncate(size)
     
-    def getbuffer(self):
+    def getbuffer(self) -> memoryview:
         self._check_open()
         self._check_readable()
-        return self._buffer.getbuffer()
+        pos = self._data.tell()
+        self._data.seek(0)
+        data = self._data.read()
+        self._data.seek(pos)
+        return memoryview(data)
     
     def __next__(self) -> bytes:
         self._check_open()
         self._check_readable()
-        return self._buffer.__next__()
+        if line := self._data.readline():
+            return line
+        raise StopIteration
     
     def __iter__(self) -> Iterator[bytes]:
         self._check_open()
         self._check_readable()
-        return self._buffer.__iter__()
+        return iter(self.readline, b'')
     
     def flush(self) -> None:
         self._check_open()
         if not self.writable():
             return
         
-        self._buffer.flush()
+        self._data.flush()
         self._info._size = self.size
-        self._info._md5sum = hashlib.md5(self._buffer.getvalue()).digest()
+        self._info._md5sum = _md5(self._data).digest()
 
         self._ark._buffer_file(self)
     
@@ -1661,49 +1731,79 @@ class ARKFile(io.BufferedIOBase):
         
         if self.writable():
             self.flush()
+            self._staged = self._ark._stage(self._data)
         self._open = False
+        if self._staged is not None:
+            self._data.close()
+            self._buffer = None
+
+    @property
+    def _data(self) -> IO[bytes]:
+        """The live buffer. Only available while the file is open."""
+        if self._buffer is None:
+            raise ValueError('I/O operation on closed file.')
+        return self._buffer
+
+    def _load(self) -> IO[bytes]:
+        buffer = tempfile.SpooledTemporaryFile(_SPOOL_MAX, dir=_payload_dir())
+        if self._staged is None or self._ark._staging is None:
+            raise ValueError('File has not been staged')
+        offset, size = self._staged
+        self._ark._staging.seek(offset)
+        _copy(self._ark._staging, buffer, size)
+        buffer.seek(0)
+        return buffer
     
-    def pack(self) -> tuple[bytes, ARKMetadata]:
-        """
-        Write this file to the bytes to be used inside ark files.
-        This returns a tuple with the first value being the
-        compressed/encrypted bytes, and the second being the
-        `ARKMetadata` instance that includes metadata for the compression/encryption
-
-        Raises:
-            BadARKFile: Unknown file version
-
-        Returns:
-            tuple[bytes, ARKMetadata]: Final bytes and metadata.
-        """
+    def pack_to(self, out: IO[bytes]) -> ARKMetadata:
+        """Compress/encrypt this file straight into `out`."""
         self.close()
-        metadata = self._ark.getmetadata(self._info)
-        result = self._buffer.getvalue()
-        metadata.original_filesize = len(result)
+        ark = self._ark
+        version = ark.header.version
+        metadata = ark.getmetadata(self._info)
+        metadata.original_filesize = self.size
+        source = self._buffer or self._load()
+        source.seek(0)
 
+        compressor: 'zlib._Compress | zstandard.ZstdCompressionObj | None' = None
         if self.compressed:
-            if self._ark.header.version == 1:
-                result = zlib.compress(result)
-            elif self._ark.header.version in [2,3,4,5]:
-                result = zstandard.compress(result)
+            if version == 1:
+                compressor = zlib.compressobj()
+            elif version in [2,3,4,5]:
+                compressor = zstandard.ZstdCompressor().compressobj(size=metadata.original_filesize)
             else:
-                raise BadARKFile(f'Unknown file version: {self._ark.header.version}')
-        
-        metadata.compressed_size = len(result)
+                raise BadARKFile(f'Unknown file version: {version}')
 
-        if self.encrypted or self.aes_encrypted:
-            if self.aes_encrypted:
-                if self._ark.aes_key is None:
-                    raise ValueError('Cannot encrypt file data')
-                file_key = self._ark._get_file_aes_key(metadata)
-                result = self._ark._aes_encrypt(result, file_key, metadata.aes_iv)
-            else:
-                result = xxtea.encrypt(result, self._ark.XXTEA_KEY)
-                metadata.encrypted_size = len(result)
-        
-        return result, metadata
+        cipher = None
+        if self.aes_encrypted:
+            if ark.aes_key is None:
+                raise ValueError('Cannot encrypt file data')
+            cipher = AES.new(ark._get_file_aes_key(metadata), AES.MODE_CTR, nonce=b'',
+                             initial_value=int.from_bytes(metadata.aes_iv, 'big'))
+        # XXTEA works on the whole file at once, so it can't be streamed
+        use_xxtea = self.encrypted and not self.aes_encrypted
+        sink = tempfile.SpooledTemporaryFile(_SPOOL_MAX, dir=_payload_dir()) if use_xxtea else out
+        start = sink.tell()
 
-    
+        def emit(data: bytes) -> None:
+            if data:
+                sink.write(cipher.encrypt(data) if cipher else data)
+
+        while chunk := source.read(_CHUNK):
+            emit(compressor.compress(chunk) if compressor else chunk)
+        if compressor:
+            emit(compressor.flush())
+        metadata.compressed_size = sink.tell() - start
+
+        if use_xxtea:
+            sink.seek(0)
+            result = xxtea.encrypt(sink.read(), ark.XXTEA_KEY)
+            metadata.encrypted_size = len(result)
+            out.write(result)
+            sink.close()
+        if source is not self._buffer:
+            source.close()
+        return metadata
+
     @property
     def closed(self) -> bool:
         return not self._open
@@ -1802,10 +1902,14 @@ class ARKFile(io.BufferedIOBase):
         Returns:
             int: File size
         """
-        pos = self._buffer.tell()
-        self._buffer.seek(0, os.SEEK_END)
-        size = self._buffer.tell()
-        self._buffer.seek(pos)
+        if self._buffer is None:
+            if self._staged is None:
+                raise ValueError('File has no data')
+            return self._staged[1]
+        pos = self._data.tell()
+        self._data.seek(0, os.SEEK_END)
+        size = self._data.tell()
+        self._data.seek(pos)
         return size
     
     def __len__(self) -> int:
@@ -1815,7 +1919,7 @@ class ARKFile(io.BufferedIOBase):
     @property
     def md5sum(self) -> str:
         """md5 checksum of this file"""
-        return hashlib.md5(self._buffer.getvalue()).hexdigest()
+        return _md5(self._buffer or self._load()).hexdigest()
 
 class ARKMetadataCollection:
     _metadata_list: list[ARKMetadata]
