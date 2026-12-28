@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import (TYPE_CHECKING, BinaryIO, Callable, Generator, Literal,
-                    TypedDict)
+                    TypedDict, overload)
 
 from .file_utils import PathOrBinaryFile, open_binary
 from .typings import DLCManifest
