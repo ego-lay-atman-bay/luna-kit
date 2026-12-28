@@ -251,6 +251,8 @@ class Quest:
             events = events,
         )
 
+QDT = TypeVar('QDT')
+
 class QuestTable(UserDict):
     data: dict[str, Quest]
 
@@ -281,6 +283,13 @@ class QuestTable(UserDict):
 
     def items(self):
         return self.data.items()
+
+    def __getitem__(self, key: str) -> Quest:
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: QDT = None) -> Quest | QDT:
+        return self.data.get(key, default)
+
 
 @dataclass
 class QuestCategory:
