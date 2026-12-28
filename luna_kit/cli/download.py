@@ -1,9 +1,9 @@
+import argparse
+
 from luna_kit.api import xxh32_file
 
 from ..console import console
 from .cli import CLI, CLICommand
-from typing import overload
-import argparse
 
 
 @CLI.register_command
@@ -111,10 +111,14 @@ class DownloadCommand(CLICommand):
     @classmethod
     def run_command(cls, args):
         import os
-        from ..api import API, Version, get_latest_version, DLCManifest
+
         import requests
         from requests import HTTPError
-        import json
+
+        from ..api import API, DLCManifest, get_latest_version
+        from ..version import Version
+
+        
         
         if not args.astc_manifest and not args.dlc_manifest:
             args.dlc_manifest = True

@@ -1,41 +1,35 @@
+import hashlib
+import io
+import os
+import urllib
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass
 from functools import wraps
-import hashlib
-import io
-import os
 from pathlib import Path
-import re
-from typing import (
-    BinaryIO,
-    Callable,
-    Generator,
-    Literal,
-    TYPE_CHECKING,
-    TypedDict,
-    overload,
-)
-import urllib
-import urllib.parse
+from typing import (TYPE_CHECKING, BinaryIO, Callable, Generator, Literal,
+                    TypedDict)
 
 from .file_utils import PathOrBinaryFile, open_binary
 from .typings import DLCManifest
 from .utils import strToInt
+from .version import Version
 
 if TYPE_CHECKING:
     from rich.console import Console
 
 try:
+    import google_play_scraper as gplay
+    import requests
     import xxhash
     from furl import furl
-    import requests
-    import google_play_scraper as gplay
 except:
     raise ImportError('api dependencies could not be found')
 
+
+
 PACKAGE_NAME = "com.gameloft.android.ANMP.GloftPOHM"
-VERSION_PATTERN = re.compile(r'^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?P<letter>[a-zA-Z]+)$')
 ASSET_HASH_SEED = 0x004D4C50
 
 def xxh32_file(file: PathOrBinaryFile, seed: int = ASSET_HASH_SEED) -> str:
@@ -117,100 +111,6 @@ def get_latest_version() -> str | None:
         key = lambda version: Version.parse(version),
         reverse = True,
     )[0]
-        
-
-
-@dataclass
-class Version:
-    major: int
-    minor: int
-    patch: int
-    letter: str
-
-    @classmethod
-    def parse(cls, version: 'str | Version'):
-        if isinstance(version, Version):
-            return copy(version)
-
-        version_match = re.search(VERSION_PATTERN, version)
-        if version_match is None:
-            raise ValueError(f'Could not parse version {version}')
-
-        version_dict = version_match.groupdict()
-
-        return cls(
-            int(version_dict['major']),
-            int(version_dict['minor']),
-            int(version_dict['patch']),
-            version_dict['letter'],
-        )
-    
-    def __str__(self) -> str:
-        return f'{self.major}.{self.minor}.{self.patch}{self.letter}'
-    
-    def __format__(self, format_spec: str, /) -> str:
-        if not format_spec:
-            return str(self)
-        
-        def replace(match: re.Match) -> str:
-            directive = match.group(1)
-            match directive:
-                case '%': return '%'
-                case 'M': return str(self.M)
-                case 'm': return str(self.m)
-                case 'p': return str(self.p)
-                case 'l': return str(self.l)
-                case None: return ''
-                case _: return f'%{directive}'
-        
-        return re.sub(r'%(.)', replace, format_spec)
-    
-    def __lt__(self, other: 'str | Version') -> bool:
-        if not isinstance(other, (str, Version)):
-            return NotImplemented
-        
-        other = Version.parse(other)
-
-        if self.major != other.major:
-            return self.major < other.major
-        elif self.minor != other.minor:
-            return self.minor < other.minor
-        elif self.patch != other.patch:
-            return self.patch < other.patch
-        elif self.letter != other.letter:
-            return self.letter < other.letter
-        
-        return False
-    
-    def __eq__(self, other: 'str | Version', /) -> bool:
-        if not isinstance(other, (str, Version)):
-            return NotImplemented
-        
-        other = Version.parse(other) # sanity check
-
-        return str(self) == str(other)
-        
-
-    def __le__(self, other: 'str | Version'):
-        if not isinstance(other, (str, Version)):
-            return NotImplemented
-        
-        other = Version.parse(other)
-
-        return self == other or self < other
-    
-    @property
-    def M(self):
-        return self.major
-    @property
-    def m(self):
-        return self.minor
-    @property
-    def p(self):
-        return self.patch
-    @property
-    def l(self):
-        return self.letter
     
 
 
@@ -367,7 +267,8 @@ class Downloader:
         content = b''
         
         if console:
-            from rich.progress import Progress, TextColumn, BarColumn, DownloadColumn, TimeRemainingColumn
+            from rich.progress import (BarColumn, DownloadColumn, Progress,
+                                       TextColumn, TimeRemainingColumn)
             from rich.table import Column
             
             with Progress(
