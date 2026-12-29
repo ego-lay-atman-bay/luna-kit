@@ -13,6 +13,9 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from luna_kit.ark import BadARKFile
+from luna_kit.version import Version
+
 from ..console import console, track
 from ._actions import GlobFiles
 from .cli import CLI, CLICommand
@@ -28,6 +31,18 @@ class ARKParser(CLICommand):
         subcommand = parser.add_subparsers(
             title = 'Action',
             dest = 'action',
+        )
+
+        info = subcommand.add_parser(
+            'info',
+            help = 'Get info about an ark file(s)',
+        )
+
+        info.add_argument(
+            'files',
+            nargs = '+',
+            action = GlobFiles,
+            help = 'Input ark file(s)',
         )
 
         list_ = subcommand.add_parser(
@@ -102,7 +117,7 @@ class ARKParser(CLICommand):
             help = 'Skip extracting encrypted files',
         )
 
-        for action in [list_, extract]:
+        for action in [info, list_, extract]:
             action.add_argument(
                 '-k', '--key', '--keys',
                 help = 'Provide extra aes keys as hex strings to test against',
@@ -149,6 +164,14 @@ class ARKParser(CLICommand):
                 help = 'Output .ark file.',
                 required = True,
             )
+
+            action.add_argument(
+                '-v', '--game-version',
+                dest = 'game_version',
+                help = "Set game version for the output.",
+            )
+
+        
     
     @classmethod
     def run_command(cls, args: Namespace):
@@ -159,7 +182,46 @@ class ARKParser(CLICommand):
         from ..ark_filename import sort_ark_filenames
         from ..utils import approximate_size
 
-        if args.action == 'list':
+        if args.action == 'info':
+            arks: list[str] = args.files
+            aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
+            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
+
+            if not arks:
+                console.print('[red]No ark files provided[/]')
+                return
+
+            first = True
+            
+            for filename in arks:
+                try:
+                    with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as arkfile:
+                        infolist = arkfile.infolist()
+
+                        if first:
+                            first = False
+                        else:
+                            console.line()
+                        
+                        console.print(f'[yellow underline]{filename}[/]')
+                        console.print(f'ARK version: {arkfile.ark_version}')
+                        console.print(f'Files: {len(infolist):,}')
+                        console.print(f'Encrypted files: {len([info for info in infolist if info.encrypted or info.aes_encrypted]):,}')
+                        console.print(f'Compressed files: {len([info for info in infolist if info.compressed]):,}')
+                        
+                        if arkfile.ark_version >= 3:
+                            console.print(f'Metadata iv: {arkfile.metadata_iv.hex()}')
+                            if arkfile.ark_version >= 5:
+                                console.print(f'AES key: {arkfile.aes_key and arkfile.aes_key.hex()}')
+                                console.print(f'Derived AES key: {arkfile.derived_aes_key}')
+                        
+                except (BadARKFile, ValueError):
+                    console.print(f'[red]"Could not read {filename}"[/]')
+                except Exception as e:
+                    e.add_note(f'ark: {os.path.basename(filename)}')
+                    raise e
+            
+        elif args.action == 'list':
             files: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
             metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
@@ -218,6 +280,7 @@ class ARKParser(CLICommand):
             arks: list[str] = args.files
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
             metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
+            
             if len(arks) == 0:
                 console.print('[red]No ark files found[/]')
                 return
@@ -237,7 +300,7 @@ class ARKParser(CLICommand):
             base_output = os.path.abspath(os.path.expanduser(base_output))
 
             for ark_filename in arks:
-                output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename)))
+                output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename))[0])
                 errors: int = 0
                 skipped: int = 0
                 try:
@@ -284,6 +347,9 @@ class ARKParser(CLICommand):
                     e.add_note(f'ark: {os.path.basename(ark_filename)}')
                     raise e
         elif args.action in ['add', 'create']:
+            # Parse (and validate) game version before opening ark file
+            version: Version | None = Version.parse(args.game_version) if args.game_version else None
+            
             output: str = os.path.abspath(os.path.expanduser(args.output))
             os.makedirs(os.path.dirname(output), exist_ok = True)
 
@@ -322,6 +388,9 @@ class ARKParser(CLICommand):
                 return
 
             with ARK(output, mode) as arkfile:
+                if version is not None:
+                    arkfile.set_game_version(version)
+                
                 for inpath, arcname in added_files:
                     arkfile.write(
                         inpath,
