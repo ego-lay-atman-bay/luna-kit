@@ -11,6 +11,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import warnings
 from typing import (
     Annotated,
     BinaryIO,
@@ -27,6 +28,7 @@ import zlib
 
 from .file_utils import PathOrBinaryFile, open_binary
 from .utils import posix_path, read_ascii_string
+from .version import VERSION_PATTERN, Version
 
 # Buffer was added in python 3.12 and I'm keeping support for 3.11
 if TYPE_CHECKING and sys.version_info >= (3,12):
@@ -522,18 +524,71 @@ class ARKInfo:
         result += ')'
         return result
 
+@dataclass(frozen=True)
+class _WriteTarget:
+    """Settings used for one `ARK.save()` call."""
+    version: int
+    key: bytes | None
+    derived: bool
+    metadata_iv: bytes
+
+
+# `None` (unencrypted), `('xxtea',)` or `('aes', effective_key, iv)`
+_Cipher = tuple | None
+
+
+def _codec(version: int) -> str:
+    return 'zlib' if version == 1 else 'zstd'
+
+
+def _derive_key(master: bytes, info: bytes) -> bytes:
+    return hmac.new(master, info, hashlib.sha256).digest()
+
+
+def _numeric(version: str | Version) -> tuple[int, int, int]:
+    """Version without the letter, for range comparisons."""
+    version = Version.parse(version)
+    return version.major, version.minor, version.patch
+
+
+def _floor_lookup(table: dict, version: Version):
+    """Value of the newest entry that is not newer than `version`, or `None`."""
+    best = max(
+        (key for key in table if _numeric(key) <= _numeric(version)),
+        key = _numeric,
+        default = None,
+    )
+    return None if best is None else table[best]
+
+
 class ARK:
+    # First game version using each ark file version
+    ARK_VERSIONS = {
+        '1.0.0m': 1,
+        '3.3.0i': 2,
+        '4.3.0o': 3,
+        '10.1.0k': 4,
+        '11.3.0m': 5,
+    }
+    # First game version which derives keys instead of using them directly
+    DERIVED_KEY_VERSION = '11.6.0o'
+    REMOTE_KEYS_URL = 'https://assets.all-the-ponies.com/luna_kit/ark_keys.json'
     XXTEA_KEY = b'4*[=\x10\xff?\x92\xa4F\xe3\x00+\x90t\x0c'
     # XXTEA_KEY = [0x3d5b2a34, 0x923fff10, 0x00e346a4, 0x0c74902b]
-    AES_KEYS = {
+    AES_KEYS: dict[str, bytes] = {
         '11.3.0m': bytes.fromhex('7d24a71a82a2d62d49d3551d0c68cb062f7c7d0bdcc506260699ff26875d71f6'),
         '11.4.0m': bytes.fromhex('d38ef7a3509ef6784f8e487fc4b10c2a83ea96430ef16f73b92ff4cbf97f0abe'),
         '11.5.0o': bytes.fromhex('b06106b62724171209adf03d1a9ba2e79485b0947a09916e60daa024837e407f'),
         '11.6.0o': bytes.fromhex('50159d258f0cdac1188b2f8d041ad9862cc5355a14d019131865ede8c8411564'),
     }
-    aes_key: bytes | None = None
+    _aes_key: bytes | None
+    _write_ark_version: int | None
+    _write_aes_key: bytes | None
+    _write_derived_aes: bool | None
+    _write_metadata_iv: bytes | None
+    _settings_changed: bool
     _aes_keys: list[bytes]
-    _aes_key_derived: bool | None = None
+    _derived_aes_key: bool | None = None
     _decompressor = zstandard.ZstdDecompressor()
 
     __file_ctx: nullcontext | BinaryIO | None
@@ -643,10 +698,16 @@ class ARK:
         self._staging = None
         self.__removed_files = []
         self._aes_keys = []
-        self._aes_key_derived = None
+        self._derived_aes_key = None
+        self._aes_key = None
+        self._write_ark_version = None
+        self._write_aes_key = None
+        self._write_derived_aes = None
+        self._write_metadata_iv = None
+        self._settings_changed = False
 
         if isinstance(aes_key, bytes):
-            self.aes_key = aes_key
+            self._aes_key = aes_key
             self._aes_keys = [aes_key]
         elif aes_key is not None:
             for key in aes_key:
@@ -655,7 +716,7 @@ class ARK:
                 self._aes_keys.append(key)
         
         if self._metadata_file is not None and self.aes_key is None and len(self._aes_keys) == 1:
-            self.aes_key = self._aes_keys[0]
+            self._aes_key = self._aes_keys[0]
         
 
         match mode:
@@ -678,6 +739,153 @@ class ARK:
         if not debug and mode in ['r', 'a']:
             self._read()
     
+    # -- values read from the file (readonly) --
+
+    @property
+    def ark_version(self) -> int:
+        """Ark file version of the file as it is on disk."""
+        return self.header.version
+
+    @property
+    def aes_key(self) -> bytes | None:
+        """AES master key of the file on disk, if known."""
+        return self._aes_key
+
+    @property
+    def derived_aes_key(self) -> bool | None:
+        """Whether the file on disk uses derived keys. `None` if not yet known."""
+        return self._derived_aes_key
+
+    @property
+    def metadata_iv(self) -> bytes:
+        """Metadata iv of the file on disk (empty before ark version 3)."""
+        return self.header.aes_metadata_iv
+
+    # -- values used by the next save() --
+
+    @property
+    def write_ark_version(self) -> int:
+        if self._write_ark_version is not None:
+            return self._write_ark_version
+        return self.header.version
+
+    @property
+    def write_aes_key(self) -> bytes | None:
+        """The key set for writing, else the key read, else the latest known key, else `None`."""
+        return self._write_aes_key or self._aes_key or _floor_lookup(
+            self.AES_KEYS, Version.parse('9999.0.0z'),
+        )
+
+    @property
+    def write_derived_aes_key(self) -> bool:
+        if self._write_derived_aes is not None:
+            return self._write_derived_aes
+        if self._derived_aes_key is not None:
+            return self._derived_aes_key
+        for version, key in self.AES_KEYS.items():
+            if key == self.write_aes_key:
+                return _numeric(version) >= _numeric(self.DERIVED_KEY_VERSION)
+        return True
+
+    @property
+    def write_metadata_iv(self) -> bytes | None:
+        """
+        The iv set for writing, else the md5 of the file stem. `None` if there's
+        no filename, in which case `save()` uses a random iv.
+        """
+        if self._write_metadata_iv is not None:
+            return self._write_metadata_iv
+        if self.filename:
+            return hashlib.md5(pathlib.Path(self.filename).stem.encode()).digest()
+        return None
+
+    def _check_can_set(self):
+        if self.closed:
+            raise ValueError('Ark file is closed')
+        if not self.writable():
+            raise ValueError('Cannot write in readonly mode')
+
+    def set_ark_version(self, version: int):
+        """Set the ark file version to write."""
+        self._check_can_set()
+        if version not in _HEADER_STRUCTS:
+            raise BadARKFile(f'Unknown file version: {version}')
+        self._write_ark_version = version
+        self._settings_changed = True
+
+    def set_aes_key(self, key: bytes, derived: bool = True):
+        """
+        Set the AES key to write with (only used by ark version 5).
+
+        Args:
+            key (bytes): 32 byte master key (16 and 24 also work if not derived).
+            derived (bool, optional): Derive the index and file keys from `key`,
+                as the game does since 11.6.0o. Defaults to True.
+        """
+        self._check_can_set()
+        if len(key) not in (16, 24, 32):
+            raise ValueError(f'AES key must be 16, 24, or 32 bytes, not {len(key)}')
+        self._write_aes_key = bytes(key)
+        self._write_derived_aes = derived
+        self._settings_changed = True
+
+    def set_metadata_iv(self, iv: Annotated[bytes, 16]):
+        """Set the metadata iv to write (ark version 3 and higher)."""
+        self._check_can_set()
+        if len(iv) != 16:
+            raise ValueError(f'iv must be 16 bytes, not {len(iv)}')
+        self._write_metadata_iv = bytes(iv)
+        self._settings_changed = True
+
+    def set_game_version(self, version: str | Version):
+        """
+        Select the ark version, AES key, and key derivation used by a game
+        version. This replaces anything set by `set_ark_version()` or
+        `set_aes_key()`.
+
+        Raises:
+            ValueError: Version is older than the first known version, or no key
+                is known for it.
+        """
+        self._check_can_set()
+        version = Version.parse(version)
+        ark_version = _floor_lookup(self.ARK_VERSIONS, version)
+        if ark_version is None:
+            raise ValueError(f'No ark version known for game version {version}')
+
+        key = None
+        derived = None
+        
+        if ark_version >= 5:
+            keys = dict(self.AES_KEYS)
+            if _numeric(version) > max(map(_numeric, keys)):
+                # Newer than anything built in, there may be a new key
+                try:
+                    keys.update(
+                        (name, key) for name, key in self._fetch_remote_keys().items()
+                        if VERSION_PATTERN.search(name)
+                    )
+                except Exception as exc:
+                    warnings.warn(f'Could not fetch remote keys, using newest built-in key: {exc}')
+            
+            key = _floor_lookup(keys, version)
+            if key is None:
+                raise ValueError(f'No AES key known for game version {version}')
+            derived = _numeric(version) >= _numeric(self.DERIVED_KEY_VERSION)
+
+        self._write_ark_version = ark_version
+        self._write_aes_key = key
+        self._write_derived_aes = derived
+        self._settings_changed = True
+
+    @classmethod
+    def _fetch_remote_keys(cls) -> dict[str, bytes]:
+        import requests
+
+        response = requests.get(cls.REMOTE_KEYS_URL, timeout = 10)
+        response.raise_for_status()
+        return {version: bytes.fromhex(key) for version, key in response.json().items()}
+
     def _archive_temp(self) -> IO[bytes]:
         """
         Temp file for rebuilding the archive: hidden, next to the source if
@@ -736,30 +944,158 @@ class ARK:
         )
         return cipher.encrypt(data)
     
-    def _derive_metadata_key(self, key: bytes) -> bytes:
-        return hmac.new(
-            key,
-            self.header.aes_metadata_iv + b'\x00ark-index',
-            hashlib.sha256,
-        ).digest()
+    def _metadata_key(self, key: bytes, derived: bool, iv: bytes) -> bytes:
+        return _derive_key(key, iv + b'\x00ark-index') if derived else key
 
-    def _derive_file_key(self, key: bytes, metadata: ARKMetadata) -> bytes:
-        return hmac.new(
-            key,
-            self.header.aes_metadata_iv + metadata.pathname.encode() + metadata.filename.encode(),
-            hashlib.sha256,
-        ).digest()
+    def _file_key(self, key: bytes, derived: bool, iv: bytes, metadata: ARKMetadata) -> bytes:
+        if not derived:
+            return key
+        return _derive_key(key, iv + metadata.pathname.encode() + metadata.filename.encode())
 
-    def _get_file_aes_key(self, metadata: ARKMetadata) -> bytes:
-        if self.aes_key is None:
-            raise ValueError('Cannot decrypt file data')
-        if self._aes_key_derived:
-            return self._derive_file_key(self.aes_key, metadata)
-        return self.aes_key
+    def _detect_derived(self, metadata: ARKMetadata, data: bytes) -> bool:
+        """Figure out whether the source uses derived keys, using one AES file."""
+        if self._aes_key is None:
+            return False
+        
+        key = self._file_key(self._aes_key, True, self.header.aes_metadata_iv, metadata)
+        result = self._aes_decrypt(data, key, metadata.aes_iv)
+        if metadata.compressed_size != metadata.original_filesize:
+            return result[:4] == _ZSTD_MAGIC
+        return hashlib.md5(result[:metadata.original_filesize]).digest() == metadata.md5sum
+
+    def _source_cipher(self, metadata: ARKMetadata, data: bytes | None = None) -> _Cipher:
+        """How this file is currently encrypted on disk."""
+        if metadata.aes_encrypted:
+            if self._aes_key is None:
+                raise ValueError('AES key is unknown, pass it as `aes_key` when opening the ark file')
+            if self._derived_aes_key is None:
+                if data is None:
+                    data = self._read_payload(metadata)
+                self._derived_aes_key = self._detect_derived(metadata, data)
+            key = self._file_key(self._aes_key, self._derived_aes_key, self.header.aes_metadata_iv, metadata)
+            return 'aes', key, metadata.aes_iv
+        if metadata.encrypted_size > 0:
+            return ('xxtea',)
+        return None
+
+    def _target_cipher(self, metadata: ARKMetadata, encrypted: bool, target: _WriteTarget) -> _Cipher:
+        if not encrypted:
+            return None
+        if target.version < 5:
+            return ('xxtea',)
+
+        if target.key is None:
+            raise ValueError('Requested aes, but no key set')
+        return (
+            'aes',
+            self._file_key(target.key, target.derived, target.metadata_iv, metadata),
+            hashlib.md5(metadata.filename.encode()).digest(),
+        )
+
+    def _decrypt_payload(self, data: bytes, cipher: _Cipher) -> bytes:
+        match cipher:
+            case None:
+                return data
+            case ('xxtea',):
+                return xxtea.decrypt(data, self.XXTEA_KEY)
+            case ('aes', key, iv):
+                return self._aes_decrypt(data, key, iv)
+            case _:
+                raise ValueError(f'Unknown cipher: {cipher}')
+
+    def _write_payload(
+        self,
+        source: IO[bytes],
+        out: IO[bytes],
+        metadata: ARKMetadata,
+        cipher: _Cipher,
+        keep_encrypted_size: bool,
+    ):
+        """
+        Encrypt an already compressed `source` into `out`, and set the
+        encryption fields on `metadata`.
+        """
+        source.seek(0)
+        start = out.tell()
+        metadata.aes_encrypted = False
+        metadata.aes_iv = b''
+        metadata.encrypted_size = 0
+
+        match cipher:
+            case None:
+                _copy(source, out)
+            case ('xxtea',):
+                # XXTEA works on the whole file at once, so it can't be streamed
+                out.write(xxtea.encrypt(source.read(), self.XXTEA_KEY))
+                metadata.encrypted_size = out.tell() - start
+            case ('aes', key, iv):
+                encryptor = AES.new(
+                    key,
+                    AES.MODE_CTR,
+                    nonce = b'',
+                    initial_value = int.from_bytes(iv, 'big'),
+                )
+                while chunk := source.read(_CHUNK):
+                    out.write(encryptor.encrypt(chunk))
+                metadata.aes_encrypted = True
+                metadata.aes_iv = iv
+                if keep_encrypted_size:
+                    metadata.encrypted_size = out.tell() - start
+
+    def _read_payload(self, metadata: ARKMetadata) -> bytes:
+        if self.__file_pointer is None:
+            raise ValueError('Ark file not open')
+        size = metadata.encrypted_size or metadata.compressed_size or metadata.original_filesize
+        self.__file_pointer.seek(metadata.file_location)
+        return self.__file_pointer.read(size)
+
+    def _copy_file(self, original: ARKMetadata, out: IO[bytes], target: _WriteTarget) -> ARKMetadata:
+        """
+        Write an unmodified file into `out`, only redoing the steps that the
+        target settings require.
+        """
+        if self.__file_pointer is None:
+            raise ValueError('Ark file not opened')
+        
+        metadata = original.copy()
+        metadata.file_location = out.tell()
+
+        compressed = original.compressed_size != original.original_filesize
+        recompress = compressed and _codec(self.header.version) != _codec(target.version)
+        encrypted = original.aes_encrypted or original.encrypted_size > 0
+        source_cipher = self._source_cipher(original)
+        target_cipher = self._target_cipher(original, encrypted, target)
+
+        if not recompress and source_cipher == target_cipher:
+            size = original.encrypted_size or original.compressed_size or original.original_filesize
+            self.__file_pointer.seek(original.file_location)
+            _copy(self.__file_pointer, out, size)
+            return metadata
+
+        data = self._decrypt_payload(self._read_payload(original), source_cipher)
+        data = data[:original.compressed_size if compressed else original.original_filesize]
+
+        if recompress:
+            data = self._decompress_file(data, self.header.version, original.original_filesize)
+            packed = zlib.compress(data) if target.version == 1 else zstandard.compress(data)
+            # Equal sizes would be read back as uncompressed
+            if len(packed) != len(data):
+                data = packed
+            metadata.compressed_size = len(data)
+        elif not compressed:
+            metadata.compressed_size = len(data)
+
+        self._write_payload(io.BytesIO(data), out, metadata, target_cipher, original.encrypted_size > 0)
+        return metadata
+
+    def _decompress_file(self, data: bytes, version: int, size: int) -> bytes:
+        if version == 1:
+            return zlib.decompress(data)
+        return self._decompressor.decompress(data, size)
 
     def _try_decrypt_metadata(self, data: bytes, key: bytes) -> tuple[bytes, bool] | None:
         # 11.6.0o+: HMAC-SHA256 derived index key
-        derived_key = self._derive_metadata_key(key)
+        derived_key = self._metadata_key(key, True, self.header.aes_metadata_iv)
         result = self._aes_decrypt(data, derived_key, self.header.aes_metadata_iv)
         if result[:4] == _ZSTD_MAGIC: # zstd magic
             return result, True
@@ -783,31 +1119,24 @@ class ARK:
                         continue
                     
                     result, derived = decrypted
-                    self.aes_key = key
-                    self._aes_key_derived = derived
+                    self._aes_key = key
+                    self._derived_aes_key = derived
                     return result
                 
                 try:
-                    import requests
-
-                    response = requests.get('https://assets.all-the-ponies.com/luna_kit/ark_keys.json')
-                    response.raise_for_status()
-                    if response.ok:
-                        remote_keys: dict[str, str] = response.json()
-
-                        for hex_key in remote_keys.values():
-                            key = bytes.fromhex(hex_key)
-                            decrypted = self._try_decrypt_metadata(data, key)
-                            if decrypted is None:
-                                continue
-                            
-                            result, derived = decrypted
-                            self.aes_key = key
-                            self._aes_key_derived = derived
-                            return result
-                    
+                    remote_keys = self._fetch_remote_keys()
                 except ImportError as exc:
                     raise ValueError("Cannot decrypt metadata") from exc
+
+                for key in remote_keys.values():
+                    decrypted = self._try_decrypt_metadata(data, key)
+                    if decrypted is None:
+                        continue
+
+                    result, derived = decrypted
+                    self._aes_key = key
+                    self._derived_aes_key = derived
+                    return result
 
                 raise ValueError('Cannot decrypt metadata')
             else:
@@ -815,21 +1144,20 @@ class ARK:
                 if decrypted is None:
                     raise ValueError('Cannot decrypt metadata')
                 result, derived = decrypted
-                self._aes_key_derived = derived
+                self._derived_aes_key = derived
                 return result
         else:
             return xxtea.decrypt(data, self.XXTEA_KEY)
 
-    def _encrypt_metadata(self, data: bytes) -> bytes:
+    def _encrypt_metadata(self, data: bytes, target: _WriteTarget) -> bytes:
         """Encrypt metadata bytes based on ARK version."""
-        if self.header.version == 5:
-            if self.aes_key is None:
-                self.aes_key = list(self.AES_KEYS.values())[-1]
+        if target.version == 5:
+            if target.key is None:
+                raise ValueError('Cannot encrypt metadata without aes key')
             
-            key = self._derive_metadata_key(self.aes_key) if self._aes_key_derived else self.aes_key
-            return self._aes_encrypt(data, key, self.header.aes_metadata_iv)
-        else:
-            return xxtea.encrypt(data, self.XXTEA_KEY)
+            key = self._metadata_key(target.key, target.derived, target.metadata_iv)
+            return self._aes_encrypt(data, key, target.metadata_iv)
+        return xxtea.encrypt(data, self.XXTEA_KEY)
     
     def _decompress_metadata(self, compressed_metadata: bytes):
         metadata_struct = _METADATA_STRUCTS[self.header.version]
@@ -914,8 +1242,8 @@ class ARK:
         
         self.__metadata_collection._sort_collection()
 
-    def _write_metadata_block(self, metadata_list: list[ARKMetadata]):
-        data = b''.join(metadata.pack(self.header.version) for metadata in metadata_list)
+    def _write_metadata_block(self, metadata_list: list[ARKMetadata], target: _WriteTarget):
+        data = b''.join(metadata.pack(target.version) for metadata in metadata_list)
         
         self.raw_metadata = data
 
@@ -923,12 +1251,12 @@ class ARK:
         if len(metadata_list) == 0:
             return data
         
-        if self.header.version in [2,3,4,5]:
+        if target.version in [2,3,4,5]:
             data = zstandard.compress(data, 12)
         
         self.compressed_metadata = data
 
-        data = self._encrypt_metadata(data)
+        data = self._encrypt_metadata(data, target)
         self.encrypted_metadata = data
 
         return data
@@ -949,45 +1277,17 @@ class ARK:
         file_data = self.__file_pointer.read(packed_size)
 
         if file_info.encrypted or file_info.aes_encrypted:
-            if file_info.aes_encrypted:
-                if self.aes_key is None:
-                    raise ValueError('Cannot decrypt file data')
-                
-                if self._aes_key_derived is None:
-                    derived_data = self._aes_decrypt(
-                        file_data,
-                        self._derive_file_key(self.aes_key, metadata),
-                        metadata.aes_iv,
-                    )
-                    if file_info.compressed:
-                        if derived_data[:4] == _ZSTD_MAGIC:
-                            self._aes_key_derived = True
-                            file_data = derived_data
-                        else:
-                            self._aes_key_derived = False
-                            file_data = self._aes_decrypt(file_data, self.aes_key, metadata.aes_iv)
-                    elif metadata.md5sum and hashlib.md5(derived_data[:metadata.original_filesize]).digest() == metadata.md5sum:
-                        self._aes_key_derived = True
-                        file_data = derived_data
-                    else:
-                        self._aes_key_derived = False
-                        file_data = self._aes_decrypt(file_data, self.aes_key, metadata.aes_iv)
-                else:
-                    file_key = self._get_file_aes_key(metadata)
-                    file_data = self._aes_decrypt(file_data, file_key, metadata.aes_iv)
-            else:
-                if self.header.version == 5:
-                    print(f'v5 file "{file_info.filename}" encrypted with xxtea', metadata)
-                
-                file_data = xxtea.decrypt(file_data, self.XXTEA_KEY)
+            if not file_info.aes_encrypted and self.header.version == 5:
+                print(f'v5 file "{file_info.filename}" encrypted with xxtea', metadata)
+            file_data = self._decrypt_payload(file_data, self._source_cipher(metadata, file_data))
         
         if file_info.compressed:
-            if self.header.version == 1:
-                file_data = zlib.decompress(file_data)
-            elif self.header.version in [2,3,4,5]:
-                file_data = self._decompressor.decompress(file_data, metadata.original_filesize)
-            else:
+            if self.header.version not in _METADATA_STRUCTS:
                 raise ValueError(f'Unknown file version: {self.header.version}')
+            # Drop any xxtea padding
+            file_data = self._decompress_file(
+                file_data[:metadata.compressed_size], self.header.version, metadata.original_filesize,
+            )
         
         # Trim extra null bytes
         file_data = file_data[:metadata.original_filesize]
@@ -1454,7 +1754,25 @@ class ARK:
         if not self.writable():
             raise ValueError('File is not writable')
         
+        # With external metadata we may not know yet if the source keys are derived
+        if self._aes_key is not None and self._derived_aes_key is None:
+            for metadata in self.__metadata_collection:
+                if metadata.aes_encrypted:
+                    data = self._read_payload(metadata)
+                    self._derived_aes_key = self._detect_derived(metadata, data)
+                    break
+
+        version = self.write_ark_version
+        target = _WriteTarget(
+            version = version,
+            key = self.write_aes_key if version == 5 else None,
+            derived = self.write_derived_aes_key if version == 5 else False,
+            metadata_iv = (self.write_metadata_iv or os.urandom(16)) if version >= 3 else b'',
+        )
+
         temp_header = self.header.copy()
+        temp_header.version = target.version
+        temp_header.aes_metadata_iv = target.metadata_iv
         temp_header.file_count = len(self._info_collection)
         temp_header.metadata_offset = -1
         temp_header.metadata_length = -1
@@ -1466,21 +1784,15 @@ class ARK:
             for info in self._info_collection.values():
                 if info.dirty:
                     offset = temp.tell()
-                    metadata = self.__file_buffer[info.filename].pack_to(temp)
+                    metadata = self.__file_buffer[info.filename]._pack_to(temp, target)
                     metadata.file_location = offset
                 else:
-                    original_metadata = self.__metadata_collection[info.filename]
-                    metadata = original_metadata.copy()
-                    metadata.file_location = temp.tell()
-
-                    self.__file_pointer.seek(original_metadata.file_location)
-                    size = original_metadata.encrypted_size or original_metadata.compressed_size or original_metadata.original_filesize
-                    _copy(self.__file_pointer, temp, size)
+                    metadata = self._copy_file(self.__metadata_collection[info.filename], temp, target)
                 
                 new_metadata.append(metadata)
             
             temp_header.metadata_offset = temp.tell()
-            packed_metadata = self._write_metadata_block(new_metadata)
+            packed_metadata = self._write_metadata_block(new_metadata, target)
             temp_header.metadata_length = len(packed_metadata)
             temp.write(packed_metadata)
 
@@ -1494,6 +1806,9 @@ class ARK:
             shutil.copyfileobj(temp, self.__file_pointer)
         
         self.header = temp_header
+        self._aes_key = target.key
+        self._derived_aes_key = target.derived if version == 5 else None
+        self._settings_changed = False
         self.__file_buffer.clear()
         self.__removed_files.clear()
         self._info_collection.clear()
@@ -1532,7 +1847,7 @@ class ARK:
         Returns:
             bool: There are changes that need to be written
         """
-        return len(self.__file_buffer) > 0 or len(self.__removed_files) > 0
+        return self._settings_changed or len(self.__file_buffer) > 0 or len(self.__removed_files) > 0
 
     def writable(self) -> bool:
         """
@@ -1754,52 +2069,35 @@ class ARKFile(io.BufferedIOBase):
         buffer.seek(0)
         return buffer
     
-    def pack_to(self, out: IO[bytes]) -> ARKMetadata:
+    def _pack_to(self, out: IO[bytes], target: _WriteTarget) -> ARKMetadata:
         """Compress/encrypt this file straight into `out`."""
         self.close()
         ark = self._ark
-        version = ark.header.version
         metadata = ark.getmetadata(self._info)
         metadata.original_filesize = self.size
         source = self._buffer or self._load()
         source.seek(0)
 
-        compressor: 'zlib._Compress | zstandard.ZstdCompressionObj | None' = None
-        if self.compressed:
-            if version == 1:
-                compressor = zlib.compressobj()
-            elif version in [2,3,4,5]:
-                compressor = zstandard.ZstdCompressor().compressobj(size=metadata.original_filesize)
-            else:
-                raise BadARKFile(f'Unknown file version: {version}')
+        with tempfile.SpooledTemporaryFile(_SPOOL_MAX, dir=_payload_dir()) as packed:
+            payload = source
+            metadata.compressed_size = metadata.original_filesize
+            if self.compressed:
+                if target.version == 1:
+                    compressor = zlib.compressobj()
+                else:
+                    compressor = zstandard.ZstdCompressor().compressobj(size=metadata.original_filesize)
+                while chunk := source.read(_CHUNK):
+                    packed.write(compressor.compress(chunk))
+                packed.write(compressor.flush())
+                # Equal sizes would be read back as uncompressed
+                if packed.tell() != metadata.original_filesize:
+                    payload = packed
+                    metadata.compressed_size = packed.tell()
 
-        cipher = None
-        if self.aes_encrypted:
-            if ark.aes_key is None:
-                raise ValueError('Cannot encrypt file data')
-            cipher = AES.new(ark._get_file_aes_key(metadata), AES.MODE_CTR, nonce=b'',
-                             initial_value=int.from_bytes(metadata.aes_iv, 'big'))
-        # XXTEA works on the whole file at once, so it can't be streamed
-        use_xxtea = self.encrypted and not self.aes_encrypted
-        sink = tempfile.SpooledTemporaryFile(_SPOOL_MAX, dir=_payload_dir()) if use_xxtea else out
-        start = sink.tell()
+            encrypted = self.encrypted or self.aes_encrypted
+            cipher = ark._target_cipher(metadata, encrypted, target)
+            ark._write_payload(payload, out, metadata, cipher, self.encrypted)
 
-        def emit(data: bytes) -> None:
-            if data:
-                sink.write(cipher.encrypt(data) if cipher else data)
-
-        while chunk := source.read(_CHUNK):
-            emit(compressor.compress(chunk) if compressor else chunk)
-        if compressor:
-            emit(compressor.flush())
-        metadata.compressed_size = sink.tell() - start
-
-        if use_xxtea:
-            sink.seek(0)
-            result = xxtea.encrypt(sink.read(), ark.XXTEA_KEY)
-            metadata.encrypted_size = len(result)
-            out.write(result)
-            sink.close()
         if source is not self._buffer:
             source.close()
         return metadata
