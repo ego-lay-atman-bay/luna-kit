@@ -1,20 +1,8 @@
 from argparse import ArgumentParser, Namespace
-import os
 from typing import Literal
 
-from rich.live import Live
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    TextColumn,
-    TimeRemainingColumn,
-    track,
-)
-from rich.table import Table
-
-from luna_kit.ark import BadARKFile
-from luna_kit.version import Version
+from rich.progress import (BarColumn, MofNCompleteColumn, TextColumn,
+                           TimeRemainingColumn, track)
 
 from ..console import console, track
 from ._actions import GlobFiles
@@ -175,12 +163,13 @@ class ARKParser(CLICommand):
     
     @classmethod
     def run_command(cls, args: Namespace):
-        import os
         import fnmatch
-        
-        from ..ark import ARK
+        import os
+
+        from ..ark import ARK, BadARKFile
         from ..ark_filename import sort_ark_filenames
         from ..utils import approximate_size
+        from ..version import Version
 
         if args.action == 'info':
             arks: list[str] = args.files

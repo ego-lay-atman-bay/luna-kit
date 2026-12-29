@@ -1,7 +1,3 @@
-from collections.abc import Iterable
-from contextlib import nullcontext
-from dataclasses import dataclass, field
-from datetime import datetime
 import hashlib
 import hmac
 import io
@@ -12,19 +8,13 @@ import struct
 import sys
 import tempfile
 import warnings
-from typing import (
-    Annotated,
-    BinaryIO,
-    IO,
-    ClassVar,
-    Iterator,
-    Literal,
-    Self,
-    TYPE_CHECKING,
-    Type,
-    TypeVar,
-)
 import zlib
+from collections.abc import Iterable
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import (IO, TYPE_CHECKING, Annotated, BinaryIO, ClassVar, Iterator,
+                    Literal, Self, Type, TypeVar)
 
 from .file_utils import PathOrBinaryFile, open_binary
 from .utils import posix_path, read_ascii_string
@@ -38,8 +28,8 @@ try:
     import dataclasses_struct as dcs
     import zstandard
     from Crypto.Cipher import AES
+
     from . import xxtea
-    from .console import console
 
 except ImportError as e:
     e.add_note('ark dependencies could not be found')
