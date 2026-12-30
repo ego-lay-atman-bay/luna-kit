@@ -1,36 +1,13 @@
 from typing import TypedDict, Literal
+from warnings import deprecated
 
-class ActionBar(TypedDict):
-    HaveCritZone: bool
-    CappingType: int
-    Weight: float
-    EffectType: int
-    BasicWidth: float
-    EffectValue: float
-    LootCount: int
-    CappingAmount: int
-    BarType: int
-    CritWidth: float
-    Loot: str
-    IconScale: float
+from .arenasettings import ArenaQTESettingsType, QTEPresetType, ActionBarType, ActionStageType
 
-class ActionStage(TypedDict):
-    ExtraBlankChance: float
-    Progress: float
-    MinBlankBars: int
+ActionBar = ActionBarType
+"""Deprecated, use `luna_kit.typeing.arenasettings.ActionBarType"""
 
-class ArenaQTPresetType(TypedDict):
-    ActionBars: list[ActionBar]
-    ActionGapMax: int
-    ActionHitsNum: int
-    ActionGapMin: int
-    ActionBossPointerForwardSpeed: float
-    ID: str
-    ActionBossSpeed: float
-    ActionCritMultiplier: int
-    ActionCritChance: float
-    ActionStages: list[ActionStage]
-    ActionBossPointerBackwardSpeed: float
+ActionStage = ActionStageType
+"""Deprecated, use `luna_kit.typeing.arenasettings.ActionStageType"""
 
-class ArenaQTESettingsType(TypedDict):
-    Presets: list[ArenaQTPresetType]
+ArenaQTPresetType = QTEPresetType
+"""Deprecated, use `luna_kit.typeing.arenasettings.QTEPresetType"""
