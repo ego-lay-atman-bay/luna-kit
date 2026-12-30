@@ -26,23 +26,9 @@ class ARKParser(CLICommand):
             help = 'Get info about an ark file(s)',
         )
 
-        info.add_argument(
-            'files',
-            nargs = '+',
-            action = GlobFiles,
-            help = 'Input ark file(s)',
-        )
-
         list_ = subcommand.add_parser(
             'list',
             help = 'List all files in an ark file',
-        )
-
-        list_.add_argument(
-            'files',
-            nargs = '+',
-            help = 'input .ark files',
-            action = GlobFiles,
         )
 
         list_.add_argument(
@@ -62,13 +48,6 @@ class ARKParser(CLICommand):
         extract = subcommand.add_parser(
             'extract',
             help = 'Extract ark files',
-        )
-        
-        extract.add_argument(
-            'files',
-            nargs = '+',
-            help = 'input .ark files',
-            action = GlobFiles,
         )
 
         extract.add_argument(
@@ -106,6 +85,13 @@ class ARKParser(CLICommand):
         )
 
         for action in [info, list_, extract]:
+            action.add_argument(
+                'files',
+                nargs = '+',
+                help = 'input .ark files',
+                action = GlobFiles,
+            )
+            
             action.add_argument(
                 '-k', '--key', '--keys',
                 help = 'Provide extra aes keys as hex strings to test against',
@@ -165,176 +151,178 @@ class ARKParser(CLICommand):
     def run_command(cls, args: Namespace):
         import fnmatch
         import os
+        from glob import glob
 
         from ..ark import ARK, BadARKFile
         from ..ark_filename import sort_ark_filenames
         from ..utils import approximate_size
         from ..version import Version
+        
 
-        if args.action == 'info':
-            arks: list[str] = args.files
+        if args.action in ['info', 'list', 'extract']:
+            filenames: list[str] = args.files
+            arks: list[str] = []
             aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
             metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
-
+            
+            for filename in filenames:
+                if os.path.isdir(filename):
+                    arks.extend(glob(os.path.join(filename, '*.ark')))
+                elif os.path.isfile(filename):
+                    arks.append(filename)
+            
             if not arks:
                 console.print('[red]No ark files provided[/]')
                 return
 
-            first = True
             
-            for filename in arks:
-                try:
-                    with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as arkfile:
-                        infolist = arkfile.infolist()
 
-                        if first:
-                            first = False
-                        else:
-                            console.line()
-                        
-                        console.print(f'[yellow underline]{filename}[/]')
-                        console.print(f'ARK version: {arkfile.ark_version}')
-                        console.print(f'Files: {len(infolist):,}')
-                        console.print(f'Encrypted files: {len([info for info in infolist if info.encrypted or info.aes_encrypted]):,}')
-                        console.print(f'Compressed files: {len([info for info in infolist if info.compressed]):,}')
-                        
-                        if arkfile.ark_version >= 3:
-                            console.print(f'Metadata iv: {arkfile.metadata_iv.hex()}')
-                            if arkfile.ark_version >= 5:
-                                console.print(f'AES key: {arkfile.aes_key and arkfile.aes_key.hex()}')
-                                console.print(f'Derived AES key: {arkfile.derived_aes_key}')
-                        
-                except (BadARKFile, ValueError):
-                    console.print(f'[red]"Could not read {filename}"[/]')
-                except Exception as e:
-                    e.add_note(f'ark: {os.path.basename(filename)}')
-                    raise e
+            if args.action == 'info':
+                first = True
+                
+                for filename in arks:
+                    try:
+                        with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as arkfile:
+                            infolist = arkfile.infolist()
+    
+                            if first:
+                                first = False
+                            else:
+                                console.line()
+                            
+                            console.print(f'[yellow underline]{filename}[/]')
+                            console.print(f'ARK version: {arkfile.ark_version}')
+                            console.print(f'Files: {len(infolist):,}')
+                            console.print(f'Encrypted files: {len([info for info in infolist if info.encrypted or info.aes_encrypted]):,}')
+                            console.print(f'Compressed files: {len([info for info in infolist if info.compressed]):,}')
+                            
+                            if arkfile.ark_version >= 3:
+                                console.print(f'Metadata iv: {arkfile.metadata_iv.hex()}')
+                                if arkfile.ark_version >= 5:
+                                    console.print(f'AES key: {arkfile.aes_key and arkfile.aes_key.hex()}')
+                                    console.print(f'Derived AES key: {arkfile.derived_aes_key}')
+                            
+                    except (BadARKFile, ValueError):
+                        console.print(f'[red]"Could not read {filename}"[/]')
+                    except Exception as e:
+                        e.add_note(f'ark: {os.path.basename(filename)}')
+                        raise e
             
-        elif args.action == 'list':
-            files: list[str] = args.files
-            aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
-            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
-            summary: dict[str, dict[Literal['files', 'errors'], int]] = {}
-            
-            for filename in files:
-                ark_name_printed = False
-
-
-                with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
-                    for info in ark.infolist():
-                        if isinstance(args.filter, list) and not any(fnmatch.fnmatch(info.filename, pattern) for pattern in args.filter):
-                            continue
-
-                        # Don't show ark name if there's no files to list
-                        if not ark_name_printed:
-                            console.print(f'[yellow underline]{os.path.basename(filename)}[/]')
-                            ark_name_printed = True
-
-                        row = [
-                            info.filename,
-                            approximate_size(info.size),
-                            info.timestamp.strftime('%Y-%m-%d %H:%M:%SZ') if info.timestamp else 'Unknown',
-                            '[red]compressed[/red]' if info.compressed  else '[green]uncompressed[/green]',
-                            '[red]encrypted[/red]' if info.encrypted or info.aes_encrypted else '[green]unencrypted[/green]',
-                        ]
-
-                        file_summary = summary.setdefault(filename, {
-                            'errors': 0,
-                            'files': 0,
-                        })
-
-                        file_summary['files'] += 1
-
-                        if args.verify:
-                            valid = ark.validate(info)
-                            row.append('[green]valid[/green]' if valid else '[red]broken[/red]')
-
-                            if not valid:
-                                file_summary['errors'] += 1
-
-                        console.print(*row, sep = ', ')
-
-            console.line()
-            console.print('Summary:')
-
-            for filename, file_summary in summary.items():
-                console.print(f'{os.path.basename(filename)}: {file_summary["files"]} files', end = '')
-                if args.verify:
-                    style = 'red' if file_summary['errors'] else 'green'
-                    console.print(f', [{style}]{file_summary["errors"]} errors[/{style}]')
-                else:
-                    console.print()
-        
-        elif args.action == 'extract':
-            arks: list[str] = args.files
-            aes_keys: list[bytes] = [bytes.fromhex(key) for key in args.aes_keys]
-            metadata_file: str | None = os.path.expanduser(args.metadata) if args.metadata else None
-            
-            if len(arks) == 0:
-                console.print('[red]No ark files found[/]')
-                return
-            
-            try:
-                arks = sort_ark_filenames(arks)
-            except:
-                console.print_exception()
-                console.print('[red]Could not smart sort files, sorting alphabetically[/]')
-                arks.sort()
-            
-            if args.output is None:
-                base_output = './{name}'
-            else:
-                base_output: str = args.output
-            
-            base_output = os.path.abspath(os.path.expanduser(base_output))
-
-            for ark_filename in arks:
-                output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename))[0])
-                errors: int = 0
-                skipped: int = 0
-                try:
-                    with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
-                        console.print(f'Extracting [yellow]{os.path.basename(ark_filename)}[/]')
-                        for filename in track(
-                            ark.namelist(),
-                            description = 'Extracting...',
-                            transient = True,
-                            columns = [
-                                TextColumn("[progress.description]{task.description}"),
-                                BarColumn(),
-                                MofNCompleteColumn(),
-                                TimeRemainingColumn(),
-                            ]
-                        ):
-                            if isinstance(args.filter, list) and not any(fnmatch.fnmatch(filename, pattern) for pattern in args.filter):
+            elif args.action == 'list':
+                summary: dict[str, dict[Literal['files', 'errors'], int]] = {}
+                
+                for filename in arks:
+                    ark_name_printed = False
+    
+    
+                    with ARK(filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
+                        for info in ark.infolist():
+                            if isinstance(args.filter, list) and not any(fnmatch.fnmatch(info.filename, pattern) for pattern in args.filter):
                                 continue
-                            if args.skip_encrypted:
-                                info = ark.getinfo(filename)
-                                if info.encrypted or info.aes_encrypted:
-                                    skipped += 1
+    
+                            # Don't show ark name if there's no files to list
+                            if not ark_name_printed:
+                                console.print(f'[yellow underline]{os.path.basename(filename)}[/]')
+                                ark_name_printed = True
+    
+                            row = [
+                                info.filename,
+                                approximate_size(info.size),
+                                info.timestamp.strftime('%Y-%m-%d %H:%M:%SZ') if info.timestamp else 'Unknown',
+                                '[red]compressed[/red]' if info.compressed  else '[green]uncompressed[/green]',
+                                '[red]encrypted[/red]' if info.encrypted or info.aes_encrypted else '[green]unencrypted[/green]',
+                            ]
+    
+                            file_summary = summary.setdefault(filename, {
+                                'errors': 0,
+                                'files': 0,
+                            })
+    
+                            file_summary['files'] += 1
+    
+                            if args.verify:
+                                valid = ark.validate(info)
+                                row.append('[green]valid[/green]' if valid else '[red]broken[/red]')
+    
+                                if not valid:
+                                    file_summary['errors'] += 1
+    
+                            console.print(*row, sep = ', ')
+    
+                console.line()
+                console.print('Summary:')
+    
+                for filename, file_summary in summary.items():
+                    console.print(f'{os.path.basename(filename)}: {file_summary["files"]} files', end = '')
+                    if args.verify:
+                        style = 'red' if file_summary['errors'] else 'green'
+                        console.print(f', [{style}]{file_summary["errors"]} errors[/{style}]')
+                    else:
+                        console.print()
+        
+            elif args.action == 'extract':
+                try:
+                    arks = sort_ark_filenames(arks)
+                except:
+                    console.print_exception()
+                    console.print('[red]Could not smart sort files, sorting alphabetically[/]')
+                    arks.sort()
+                
+                if args.output is None:
+                    base_output = './{name}'
+                else:
+                    base_output: str = args.output
+                
+                base_output = os.path.abspath(os.path.expanduser(base_output))
+    
+                for ark_filename in arks:
+                    output = base_output.format(name = os.path.splitext(os.path.basename(ark_filename))[0])
+                    errors: int = 0
+                    skipped: int = 0
+                    try:
+                        with ARK(ark_filename, aes_key = aes_keys, metadata_file = metadata_file) as ark:
+                            console.print(f'Extracting [yellow]{os.path.basename(ark_filename)}[/]')
+                            for filename in track(
+                                ark.namelist(),
+                                description = 'Extracting...',
+                                transient = True,
+                                columns = [
+                                    TextColumn("[progress.description]{task.description}"),
+                                    BarColumn(),
+                                    MofNCompleteColumn(),
+                                    TimeRemainingColumn(),
+                                ]
+                            ):
+                                if isinstance(args.filter, list) and not any(fnmatch.fnmatch(filename, pattern) for pattern in args.filter):
                                     continue
-                            try:
-                                ark.extract(
-                                    filename,
-                                    output,
-                                    check_timestamp = not args.force,
-                                    check_hash = not args.force,
-                                )
-                            except Exception as e:
-                                e.add_note(f'filename: {filename}')
-                                errors += 1
-                                if args.ignore_errors:
-                                    console.print(filename, e)
-                                else:
-                                    raise e
+                                if args.skip_encrypted:
+                                    info = ark.getinfo(filename)
+                                    if info.encrypted or info.aes_encrypted:
+                                        skipped += 1
+                                        continue
+                                try:
+                                    ark.extract(
+                                        filename,
+                                        output,
+                                        check_timestamp = not args.force,
+                                        check_hash = not args.force,
+                                    )
+                                except Exception as e:
+                                    e.add_note(f'filename: {filename}')
+                                    errors += 1
+                                    if args.ignore_errors:
+                                        console.print(filename, e)
+                                    else:
+                                        raise e
+                        
+                        console.print(f'[{"green" if errors == 0 else "yellow"}]Finished with {errors} errors[/]')
+                        if skipped:
+                            console.print(f'[yellow]Skipped {skipped} encrypted files[/]')
+    
+                    except Exception as e:
+                        e.add_note(f'ark: {os.path.basename(ark_filename)}')
+                        raise e
                     
-                    console.print(f'[{"green" if errors == 0 else "yellow"}]Finished with {errors} errors[/]')
-                    if skipped:
-                        console.print(f'[yellow]Skipped {skipped} encrypted files[/]')
-
-                except Exception as e:
-                    e.add_note(f'ark: {os.path.basename(ark_filename)}')
-                    raise e
         elif args.action in ['add', 'create']:
             # Parse (and validate) game version before opening ark file
             version: Version | None = Version.parse(args.game_version) if args.game_version else None
