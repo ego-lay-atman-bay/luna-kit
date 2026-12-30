@@ -226,7 +226,7 @@ class Quest:
                     ))
             
             end_events = []
-            end_el = rewards_el.find('OnQuestComplete')
+            end_el = events_el.find('OnQuestComplete')
             if end_el is not None:
                 for event in end_el:
                     end_events.append(Event(
