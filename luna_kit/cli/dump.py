@@ -336,21 +336,43 @@ class DumpCommand(CLICommand):
 
                 for atlas_folder, atlas_filename in atlas_files:
                     timestamp = os.path.getmtime(atlas_filename)
-                    atlas = TexAtlas(atlas_filename)
+                    try:
+                        atlas = TexAtlas(atlas_filename)
+                    except Exception as e:
+                        e.add_note(f'texatlas: {atlas_filename}')
+                        if args.ignore_errors:
+                            console.print(e)
+                            progress.update(files_progress, advance = 1)
+                            continue
+                        raise
+
                     progress.update(
                         atlas_progress,
                         description = os.path.basename(atlas_filename),
-                        total = len(atlas.images),
+                        total = len(atlas),
                         completed = 0,
                     )
                     for image in atlas.images:
-                        image_filename = os.path.join(atlas_folder, image.filename)
-                        if not os.path.exists(image_filename):
-                            os.makedirs(os.path.dirname(image_filename), exist_ok = True)
-                            image.image.save(image_filename)
-                            os.utime(image_filename, (timestamp, timestamp))
-
-                        progress.update(atlas_progress, advance = 1)
+                        try:
+                            image_filename = os.path.join(atlas_folder, image.filename)
+                            if not os.path.exists(image_filename):
+                                os.makedirs(os.path.dirname(image_filename), exist_ok = True)
+                                image.image.save(image_filename)
+                                os.utime(image_filename, (timestamp, timestamp))
+                        except Exception as e:
+                            e.add_note(f'texatlas: {atlas_filename}')
+                            e.add_note(f'sprite: {getattr(image, "filename", "<unknown>")}')
+                            sprite = getattr(image, 'sprite', None)
+                            e.add_note(f'atlas: {getattr(sprite, "atlas", "<unknown>")}')
+                            console.print(
+                                f'[yellow]Warning:[/] could not extract sprite '
+                                f'{getattr(image, "filename", "<unknown>")!r} from '
+                                f'{os.path.basename(atlas_filename)}: {e}'
+                            )
+                            if not args.ignore_errors and not isinstance(e, (FileNotFoundError, OSError)):
+                                raise
+                        finally:
+                            progress.update(atlas_progress, advance = 1)
                     progress.update(files_progress, advance = 1)
 
         if args.pvr:

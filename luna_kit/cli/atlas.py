@@ -65,26 +65,35 @@ class AtlasCommand(CLICommand):
                 raise FileNotFoundError(f'file "{file}" does not exist or is a directory.')
             
 
-            atlas = TexAtlas(
-                file,
-                search_folders = search_folders,
-                smart_search = args.smart_search,
-            )
+            try:
+                atlas = TexAtlas(
+                    file,
+                    search_folders = search_folders,
+                    smart_search = args.smart_search,
+                )
+            except Exception as e:
+                console.print(f'[red]Failed to read texatlas {file}: {e}[/]')
+                continue
             
             for image in track(
                 atlas.images,
                 'saving...',
                 console = console,
             ):
-                console.print(image.filename)
-                if not args.output:
-                    dir = image.dir
-                else:
-                    dir = os.path.expanduser(args.output)
-                
-                filename = os.path.join(dir, image.filename)
-                os.makedirs(os.path.dirname(filename), exist_ok = True)
-                
-                if not args.override_existing and os.path.exists(filename):
-                    continue
-                image.image.save(filename)
+                try:
+                    console.print(image.filename)
+                    if not args.output:
+                        dir = image.dir
+                    else:
+                        dir = os.path.expanduser(args.output)
+                    
+                    filename = os.path.join(dir, image.filename)
+                    os.makedirs(os.path.dirname(filename), exist_ok = True)
+                    
+                    if not args.override_existing and os.path.exists(filename):
+                        continue
+                    image.image.save(filename)
+                except Exception as e:
+                    e.add_note(f'texatlas: {file}')
+                    e.add_note(f'sprite: {getattr(image, "filename", "<unknown>")}')
+                    console.print(f'[red]Failed to extract {getattr(image, "filename", "<unknown>")}: {e}[/]')
