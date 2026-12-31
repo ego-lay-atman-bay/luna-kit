@@ -16,6 +16,33 @@ except ImportError as e:
     raise e
 
 
+ASTC_BLOCKS = [(4,4), (5,4), (5,5), (6,5), (6,6), (8,5), (8,6), (8,8),
+               (10,5), (10,6), (10,8), (10,10), (12,10), (12,12)]
+
+def _pvrtc_2bpp(data, width, height):
+    return texture2ddecoder.decode_pvrtc(data, width, height, True)
+
+DECODERS = {
+    0: _pvrtc_2bpp,
+    1: _pvrtc_2bpp,
+    2: texture2ddecoder.decode_pvrtc,
+    3: texture2ddecoder.decode_pvrtc,
+    6: texture2ddecoder.decode_etc1,
+    7: texture2ddecoder.decode_bc1,
+    10: texture2ddecoder.decode_bc3,
+    11: texture2ddecoder.decode_bc3,
+    12: texture2ddecoder.decode_bc4,
+    13: texture2ddecoder.decode_bc5,
+    14: texture2ddecoder.decode_bc6,
+    15: texture2ddecoder.decode_bc7,
+    22: texture2ddecoder.decode_etc2,
+    23: texture2ddecoder.decode_etc2a8,
+    24: texture2ddecoder.decode_etc2a1,
+    25: texture2ddecoder.decode_eacr,
+    26: texture2ddecoder.decode_eacrg,
+    **{27 + i: lambda d, w, h, bw=bw, bh=bh: texture2ddecoder.decode_astc(d, w, h, bw, bh)
+       for i, (bw, bh) in enumerate(ASTC_BLOCKS)},
+}
 
 
 @dcs.dataclass_struct(size = 'std', byteorder='little')
@@ -164,75 +191,19 @@ class PVR:
         else:
             format = struct.unpack('I', self.header.format)[0]
             
-            match format:
-                case 6:
-                    decoded_bytes = texture2ddecoder.decode_etc1(
-                        self.image_data,
-                        self.header.width,
-                        self.header.height,
-                    )
-                    image = Image.frombytes(
-                        "RGBA",
-                        (self.header.width, self.header.height),
-                        decoded_bytes,
-                        "raw",
-                        ('BGRA'),
-                    )
-                case 7:
-                    decoded_bytes = texture2ddecoder.decode_bc1(
-                        self.image_data,
-                        self.header.width,
-                        self.header.height,
-                    )
-                    image = Image.frombytes(
-                        "RGBA",
-                        (self.header.width, self.header.height),
-                        decoded_bytes,
-                        "raw",
-                        ('BGRA'),
-                    )
-                case 11:
-                    decoded_bytes = texture2ddecoder.decode_bc3(
-                        self.image_data,
-                        self.header.width,
-                        self.header.height,
-                    )
-                    image = Image.frombytes(
-                        "RGBA",
-                        (self.header.width, self.header.height),
-                        decoded_bytes,
-                        "raw",
-                        ('BGRA'),
-                    )
-                case 23:
-                    decoded_bytes = texture2ddecoder.decode_etc2a8(
-                        self.image_data,
-                        self.header.width,
-                        self.header.height,
-                    )
-                    image = Image.frombytes(
-                        "RGBA",
-                        (self.header.width, self.header.height),
-                        decoded_bytes,
-                        "raw",
-                        ('BGRA'),
-                    )
-                case 34:
-                    decoded_bytes = texture2ddecoder.decode_astc(
-                        self.image_data,
-                        self.header.width,
-                        self.header.height,
-                        8, 8,
-                    )
-                    image = Image.frombytes(
-                        "RGBA",
-                        (self.header.width, self.header.height),
-                        decoded_bytes,
-                        "raw",
-                        ('BGRA'),
-                    )
-                case _:
+            size = (self.header.width, self.header.height)
+            
+            if format in (8, 9):  # DXT2, DXT3 / BC2
+                image = Image.frombytes('RGBA', size, self.image_data, 'bcn', 2)
+            else:
+                decoder = DECODERS.get(format)
+                # odd channel types are the signed ones
+                if format in (25, 26) and self.header.channel_type % 2 == 1:
+                    decoder = (texture2ddecoder.decode_eacr_signed if format == 25
+                               else texture2ddecoder.decode_eacrg_signed)
+                if decoder is None:
                     raise NotImplementedError(f'Format {format} not implemented')
+                image = Image.frombytes('RGBA', size, decoder(self.image_data, *size), 'raw', 'BGRA')
         
         return image
     
