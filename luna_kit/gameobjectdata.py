@@ -171,70 +171,78 @@ class GameObjectData(dict):
     def _parse_game_data(self, data_xml: etree._Element):
         self.clear()
         
-        for category_xml in data_xml:
-            if category_xml.tag != 'Category':
-                continue
-            
-            category_data = {}
-            category_name = category_xml.attrib['ID']
-            category_info = self.CATEGORY_DATA.setdefault(category_name, {})
-            
-            self[category_name] = category_data
-            
-            for game_object_xml in category_xml:
-                if game_object_xml.tag != 'GameObject':
-                    continue
-
-                object_id = game_object_xml.attrib['ID']
-                game_object_data = GameObject(
-                    id = object_id,
-                    category = category_name,
-                )
-                category_data[object_id] = game_object_data
-                
-                for parameter_name, parameter_info in category_info.items():
-                    parameter_xml = game_object_xml.find(parameter_name)
-                    # if parameter_xml is None:
-                    #     if not parameter_info['optional'] and not parameter_info['exclude']:
-                    #         warnings.warn(f'parameter {parameter_name} on {object_id} in category {category_name} is not optional')
-
-                    if parameter_xml is None and parameter_info['optional']:
+        for element in data_xml:
+            if element.tag == 'Category':
+                category_name = element.attrib.get('ID', '')
+                for game_object_xml in element:
+                    if game_object_xml.tag != 'GameObject':
                         continue
-                        
-                    parameter_data = {}
-                    
-                    game_object_data[parameter_name] = parameter_data
-                    
-                    for attribute_name, attribute_info in parameter_info['attributes'].items():
-                        attribute_data = None
-                        if attribute_info['array_length'] > 0:
-                            attribute_data = []
-                            if parameter_xml is not None:
-                                attribute_xml = parameter_xml.find(attribute_name)
-                                if attribute_xml is not None:
-                                    for item in attribute_xml:
-                                        attribute_data.append(self._parse_game_value(
-                                            item.attrib.get('Value', ''), 
-                                            attribute_info['type'],
-                                        ))
-                                elif attribute_info['default'] is not None:
-                                    attribute_data.extend(self._parse_game_value(
-                                        attribute_info['default'],
-                                        attribute_info['type'],
-                                    ) for _ in range(attribute_info['array_length']))
-                        else:
-                            if parameter_xml is not None:
-                                attribute_data = self._parse_game_value(
-                                    parameter_xml.attrib.get(attribute_name, ''),
+                    self._parse_game_object(game_object_xml, category_name)
+            elif element.tag == 'GameObject':
+                # Older format: <GameObject Category="..." ID="..."> at top level
+                category_name = element.attrib.get('Category', '')
+                self._parse_game_object(element, category_name)
+
+    def _parse_game_object(self, game_object_xml: etree._Element, category_name: str):
+        object_id = game_object_xml.attrib.get('ID', '')
+        if not object_id:
+            return
+        if not category_name:
+            # Fallback for unexpected formats
+            category_name = game_object_xml.attrib.get('Category', '')
+
+        category_data = self.setdefault(category_name, {})
+        category_info = self.CATEGORY_DATA.setdefault(category_name, {})
+
+        game_object_data = GameObject(
+            id = object_id,
+            category = category_name,
+        )
+        category_data[object_id] = game_object_data
+        
+        for parameter_name, parameter_info in category_info.items():
+            parameter_xml = game_object_xml.find(parameter_name)
+            # if parameter_xml is None:
+            #     if not parameter_info['optional'] and not parameter_info['exclude']:
+            #         warnings.warn(f'parameter {parameter_name} on {object_id} in category {category_name} is not optional')
+
+            if parameter_xml is None and parameter_info['optional']:
+                continue
+                
+            parameter_data = {}
+            
+            game_object_data[parameter_name] = parameter_data
+            
+            for attribute_name, attribute_info in parameter_info['attributes'].items():
+                attribute_data = None
+                if attribute_info['array_length'] > 0:
+                    attribute_data = []
+                    if parameter_xml is not None:
+                        attribute_xml = parameter_xml.find(attribute_name)
+                        if attribute_xml is not None:
+                            for item in attribute_xml:
+                                attribute_data.append(self._parse_game_value(
+                                    item.attrib.get('Value', ''), 
                                     attribute_info['type'],
-                                )
-                            else:
-                                attribute_data = self._parse_game_value(
-                                    attribute_info['default'],
-                                    attribute_info['type'],
-                                )
-                        
-                        parameter_data[attribute_name] = attribute_data
+                                ))
+                        elif attribute_info['default'] is not None:
+                            attribute_data.extend(self._parse_game_value(
+                                attribute_info['default'],
+                                attribute_info['type'],
+                            ) for _ in range(attribute_info['array_length']))
+                else:
+                    if parameter_xml is not None:
+                        attribute_data = self._parse_game_value(
+                            parameter_xml.attrib.get(attribute_name, ''),
+                            attribute_info['type'],
+                        )
+                    else:
+                        attribute_data = self._parse_game_value(
+                            attribute_info['default'],
+                            attribute_info['type'],
+                        )
+                
+                parameter_data[attribute_name] = attribute_data
     
     def _parse_shopdata(self, shopdata: etree._Element):
         self.shopdata.clear()
