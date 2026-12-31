@@ -69,6 +69,7 @@ class MetadataHeader:
 
 class PVR:
     MAGIC: bytes = b'PVR\x03'
+    image: Image.Image
     
     def __init__(
         self,
@@ -83,10 +84,10 @@ class PVR:
         self.metadata = {}
         self.metadata_block = b''
         
-        self.image: Image.Image | None = None
-
         if file is not None:
             self.read(file)
+        else:
+            self.image = Image.new('RGBA', (0,0))
     
     @property
     def premultiplied(self):
@@ -111,8 +112,6 @@ class PVR:
         self.metadata_header = MetadataHeader()
         self.metadata = {}
         self.metadata_block = b''
-        
-        self.image = None
         
         with open_binary(file) as open_file:
             if isinstance(file, (str, Path)):
